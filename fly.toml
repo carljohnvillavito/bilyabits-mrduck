@@ -1,0 +1,49 @@
+# Fly.io app config.
+#
+#   fly apps create bilyabits-mrduck
+#   fly secrets set API_KEY=sk-... HTTPS_PROXY=http://user:pass@host:port
+#   fly deploy
+#
+# The app name drives the hostname: https://bilyabits-mrduck.fly.dev
+#
+# Port note: the image defaults to PORT=7860 for the Hugging Face target, so
+# internal_port matches it here rather than overriding the image.
+app = "bilyabits-mrduck"
+primary_region = "sin"          # Singapore: lowest RTT from PH. See the egress note.
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "7860"
+  NODE_ENV = "production"
+  # Fly terminates TLS in front of the Machine.
+  TRUST_PROXY = "1"
+  RATE_LIMIT_PER_MIN = "30"
+  # Measured upstream ceiling is ~20,000 chars; keep headroom.
+  DUCK_MAX_PROMPT_CHARS = "19000"
+  DUCK_MAX_SYSTEM_CHARS = "5000"
+
+[http_service]
+  internal_port = 7860
+  force_https = true
+  # Suspend rather than stop: the challenge cache and sessions are process-local,
+  # so a resume keeps the solved proof instead of paying for a new handshake.
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  # Zero when idle. Cold start is a few seconds from suspend.
+  min_machines_running = 0
+  processes = ["app"]
+
+[[http_service.checks]]
+  grace_period = "20s"
+  interval = "30s"
+  method = "GET"
+  path = "/health"
+  timeout = "5s"
+
+# 1 GB: jsdom plus the challenge solver is the peak-allocation path, and 512 MB
+# is the size where a solve can get OOM-killed mid-handshake.
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

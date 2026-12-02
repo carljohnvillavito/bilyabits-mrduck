@@ -777,6 +777,38 @@ Cloudflare Workers cannot run this service: the challenge solver needs a DOM
 (jsdom), the free plan allows 10 ms CPU and 128 MB, and the proof requires a
 connection the runtime does not let you pin.
 
+### Fly.io (Machines)
+
+Fly runs the Dockerfile as-is, charges per second, and has no free tier since
+October 2024 (new orgs get a ~$1 / 7-day trial, card required). What it buys is
+a real container, scale-to-suspend, and a region next door to you.
+
+```bash
+FLY_API_TOKEN=... ./scripts/deploy-fly.sh
+# optional: HTTPS_PROXY=http://user:pass@host:port  REGION=sin
+```
+
+Cost of the config in `fly.toml` (shared-cpu-1x, 1 GB, always-on, `iad` rates —
+Singapore is a few percent higher):
+
+| line | rate |
+|---|---|
+| compute, `shared-cpu-1x` 1 GB | ~$6.70 / mo |
+| compute, same size **suspended** when idle | rootfs only, ~$0.15 / GB / mo |
+| egress | ~$0.02 / GB |
+| volumes | $0.15 / GB / mo (none needed here) |
+
+`auto_stop_machines = "suspend"` matters more than the price: the challenge
+proof and sessions are process-local, and a suspend/resume keeps them instead of
+paying for a fresh handshake on every cold start.
+
+**Egress is still the wall.** Fly Machines sit in datacenters, and the upstream
+CDN drops SYNs from datacenter ranges — same result as Render and the same
+result as a Hugging Face Space. Fly adds one thing the others do not: a
+WireGuard mesh, so the Machine can route outbound traffic through a peer you
+control. That peer has to be residential for the upstream to answer, which makes
+it equivalent to the tunnel below, just with more moving parts.
+
 ### Hugging Face Spaces (Docker)
 
 A Space is a Docker host with a public hostname, a free CPU tier of 2 vCPU /
