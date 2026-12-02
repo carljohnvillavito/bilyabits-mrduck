@@ -777,15 +777,51 @@ Cloudflare Workers cannot run this service: the challenge solver needs a DOM
 (jsdom), the free plan allows 10 ms CPU and 128 MB, and the proof requires a
 connection the runtime does not let you pin.
 
+### Hugging Face Spaces (Docker)
+
+A Space is a Docker host with a public hostname, a free CPU tier of 2 vCPU /
+16 GB RAM, and no build minutes to pay for. The free tier is more generous than
+Render's free plan and the extra memory matters: jsdom plus the challenge solver
+is the peak-allocation path in this service.
+
+```bash
+HF_TOKEN=hf_xxx ./scripts/deploy-hf.sh
+# optional: HF_SPACE=my-space API_KEY=sk-mine HTTPS_PROXY=http://user:pass@host:port
+```
+
+The script builds `dist-hf/` (Space README with its frontmatter, `Dockerfile`,
+`server/`), creates the Space if it is missing, force-pushes the tree, then sets
+`API_KEY` (and `HTTPS_PROXY` when given) as Space secrets. Re-running it
+redeploys; the Space repo is derived state, so its history is replaced each time.
+
+What is different on Spaces:
+
+| Constraint | Consequence |
+|---|---|
+| the app must listen on `app_port` | `Dockerfile` sets `PORT=7860` and `app_port: 7860` in the Space README |
+| the README must carry `sdk:` / `app_port:` frontmatter | the Space ships `space/README.md`, never the GitHub README |
+| env is not part of the git tree | `API_KEY` / `HTTPS_PROXY` are pushed through `/api/spaces/{id}/secrets` |
+| container runs as uid 1000 | the image creates `app` (uid 1000) and drops to it |
+| free CPU tier sleeps when idle | first request after a sleep pays a ~30 s cold start |
+| filesystem is ephemeral | nothing persists; sessions and the challenge cache are process-local, which is already the design |
+
+Egress is the same wall as Render: Spaces run on AWS, and DuckDuckGo drops SYNs
+from datacenter ranges. `/diag/upstream` on the Space is the honest test —
+`200` means the host is usable, `socket timeout` means it needs `HTTPS_PROXY`
+with a sticky residential session. The container itself will boot and serve
+`/health` either way.
+
 ### Docker
 
 ```bash
 docker build -t bilyabits-mrduck .
-docker run --rm -p 3000:3000 -e API_KEY=sk-local bilyabits-mrduck
+docker run --rm -p 7860:7860 -e API_KEY=sk-local bilyabits-mrduck
+# override the port for a non-Spaces host:
+docker run --rm -p 3000:3000 -e PORT=3000 -e API_KEY=sk-local bilyabits-mrduck
 ```
 
-The image is `node:22-alpine`, installs production dependencies only, and runs
-as the same entry point.
+The image is `node:24-alpine`, installs production dependencies only, exposes
+`7860` by default (the Spaces convention), and runs as a non-root user.
 
 ### Production checklist
 
