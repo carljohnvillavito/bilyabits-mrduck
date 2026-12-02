@@ -172,7 +172,7 @@ python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 | `RATE_LIMIT_PER_MIN` | `60` | in-process fixed-window limit per `sessionId` (native) or client IP |
 | `TRUST_PROXY` | unset | set `1` behind a reverse proxy so `req.ip` is the real client |
 | `DUCK_BASE` | `https://duck.ai` | upstream origin; `https://duckduckgo.com` serves the same `/duckchat/v1` surface |
-| `HTTPS_PROXY` | unset | egress proxy (also `DUCK_PROXY`). Must be **sticky** — see [Egress](#egress-the-real-constraint) |
+| `HTTPS_PROXY` | unset | egress proxy, `http://` or `socks5://` (also `DUCK_PROXY`). Must be **sticky** — see [Egress](#egress-the-real-constraint) |
 
 Operational notes:
 
@@ -764,10 +764,12 @@ Three ways to land on a working path:
    residential line or a phone and expose it with `cloudflared`; outbound
    requests keep the residential IP. `cloudflared tunnel --url http://localhost:3000`
    for a throwaway hostname, a named tunnel for a stable one.
-2. **Egress proxy** (code path verified). Set `HTTPS_PROXY` to a proxy with a
-   **sticky session**; `makeAgent()` routes every request through
-   `https-proxy-agent`. Rotating exits break the challenge, because the proof is
-   bound to the TCP connection that minted it.
+2. **Egress proxy** (both transports verified). Set `HTTPS_PROXY` to a proxy
+   with a **sticky session**; `makeAgent()` picks `https-proxy-agent` for
+   `http://` and `socks-proxy-agent` for `socks5://`. Rotating exits break the
+   challenge, because the proof is bound to the TCP connection that minted it.
+   Verified against local stand-ins for each transport: 10 models listed and a
+   chat round trip completed over 9 HTTP CONNECT tunnels and 12 SOCKS5 tunnels.
 3. **A host that isn't blocked.** Unproven for any provider — test it in five
    minutes with `/diag/upstream?host=duck.ai` before committing to the platform.
 

@@ -2,6 +2,7 @@ const https = require("https");
 const crypto = require("crypto");
 const { JSDOM } = require("jsdom");
 const { HttpsProxyAgent } = require("https-proxy-agent");
+const { SocksProxyAgent } = require("socks-proxy-agent");
 
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -21,8 +22,10 @@ const PROXY_URL = process.env.HTTPS_PROXY || process.env.https_proxy || process.
 
 function makeAgent(maxSockets) {
   const opts = { keepAlive: true, maxSockets };
-  if (PROXY_URL) return new HttpsProxyAgent(PROXY_URL, opts);
-  return new https.Agent(opts);
+  if (!PROXY_URL) return new https.Agent(opts);
+  // Residential providers ship both flavours; the scheme decides the agent.
+  if (/^socks/i.test(PROXY_URL)) return new SocksProxyAgent(PROXY_URL, opts);
+  return new HttpsProxyAgent(PROXY_URL, opts);
 }
 
 const b64 = (buf) => Buffer.from(buf).toString("base64");
