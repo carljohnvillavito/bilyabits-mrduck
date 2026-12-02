@@ -77,14 +77,19 @@ function createApp() {
   // Reachability probe for the upstream host, behind the same API key gate as
   // the rest of /v1. Exists because "the request hangs" is indistinguishable
   // between DNS, blocked egress, and a slow upstream from the outside.
-  app.get("/diag/upstream", async (_req, res) => {
-    const out = {};
+  app.get("/diag/upstream", async (req, res) => {
+    const allowed = new Set(["duck.ai", "duckduckgo.com", "api.github.com"]);
+    const target = String(req.query.host || "duck.ai");
+    if (!allowed.has(target)) {
+      return res.status(400).json({ error: { message: `host must be one of ${[...allowed].join(", ")}` } });
+    }
+    const out = { host: target };
     const t0 = Date.now();
     try {
       out.dns = {
         ms: Date.now() - t0,
         addrs: await Promise.race([
-          dns.lookup("duck.ai", { all: true }),
+          dns.lookup(target, { all: true }),
           new Promise((_r, reject) =>
             setTimeout(() => reject(Object.assign(new Error("dns timeout"), { code: "EDNSTIMEOUT" })), 5000),
           ),
@@ -96,7 +101,7 @@ function createApp() {
     out.get = await new Promise((resolve) => {
       const started = Date.now();
       const req = https.get(
-        { host: "duck.ai", path: "/", timeout: 8000, headers: { "user-agent": "Mozilla/5.0" } },
+        { host: target, path: "/", timeout: 8000, headers: { "user-agent": "Mozilla/5.0" } },
         (r) => {
           r.resume();
           r.on("end", () => resolve({ status: r.statusCode, ms: Date.now() - started }));

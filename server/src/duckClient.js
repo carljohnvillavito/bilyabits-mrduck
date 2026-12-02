@@ -2,11 +2,16 @@ const https = require("https");
 const crypto = require("crypto");
 const { JSDOM } = require("jsdom");
 
-const HOST = "duck.ai";
-const BASE = "https://duck.ai";
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+
+// Upstream is fronted by a CDN that silently blackholes some datacenter egress
+// ranges (a TLS handshake to duck.ai hangs from Render's Oregon zone while the
+// same request from a residential IP completes in <500ms). duckduckgo.com
+// serves the identical /duckchat/v1 surface, so the host is configurable.
+const BASE = (process.env.DUCK_BASE || "https://duck.ai").replace(/\/+$/, "");
+const HOST = new URL(BASE).hostname;
 
 const b64 = (buf) => Buffer.from(buf).toString("base64");
 const sha256b64 = (s) => b64(crypto.createHash("sha256").update(s).digest());
@@ -49,7 +54,7 @@ function toParts(messages) {
 // Run the duck.ai jsa challenge under jsdom, mirroring a plain Chrome report.
 async function solveChallenge(src, ua = UA) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", {
-    url: "https://duck.ai/",
+    url: BASE + "/",
     userAgent: ua,
     runScripts: "outside-only",
     pretendToBeVisual: true,
@@ -101,8 +106,8 @@ function buildProof(solved) {
     ...(solved.meta || {}),
     origin: BASE,
     stack:
-      "Error\nat l (https://duck.ai/dist/duckai-dist/entry.duckai.js:2:2129171)\n" +
-      "at async https://duck.ai/dist/duckai-dist/entry.duckai.js:2:1859809",
+      `Error\nat l (${BASE}/dist/duckai-dist/entry.duckai.js:2:2129171)\n` +
+      `at async ${BASE}/dist/duckai-dist/entry.duckai.js:2:1859809`,
     duration: "58",
   };
   return b64json(proof);
