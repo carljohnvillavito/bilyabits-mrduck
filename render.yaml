@@ -1,6 +1,8 @@
 services:
+  # Service name is load-bearing: Render derives the public hostname from it.
+  # name: bilyabits-mrduck -> https://bilyabits-mrduck.onrender.com
   - type: web
-    name: duck-web-api
+    name: bilyabits-mrduck
     runtime: node
     plan: free
     region: oregon
@@ -10,8 +12,11 @@ services:
     healthCheckPath: /health
     autoDeploy: false
     envVars:
+      # jsdom 31 -> html-encoding-sniffer 7 -> @exodus/bytes 1.x is ESM-only and
+      # is loaded through require(). Node 22.12+ enables require(esm); 22.11
+      # crashes at boot with ERR_REQUIRE_ESM. Keep this >= 24.15 for jsdom 31.
       - key: NODE_VERSION
-        value: "22.11.0"
+        value: "24.23.0"
       - key: NODE_ENV
         value: production
       # Render generates a strong key; clients must send
