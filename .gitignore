@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnp/
+.pnp.js
+
+# Secrets and local config
+.env
+.env.local
+.env.*.local
+server/.env
+python/.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Build and test artifacts
+*.log
+coverage/
+dist/
+build/
+
+# Scraped upstream bundle (proprietary, not redistributed)
+_rev/
+
+# Cloned package (if present)
+package/
+
+# Session state / tooling scratch
+.clarify/
+.sessions/
+
+# OS noise
+.DS_Store
+Thumbs.db

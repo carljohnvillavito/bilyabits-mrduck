@@ -1,0 +1,919 @@
+# bilyabits-mrduck
+
+> Self-hosted REST + OpenAI/Anthropic-compatible gateway for DuckDuckGo AI Chat.
+
+A reverse-engineered, production-shaped API over `duck.ai` that speaks three
+protocols simultaneously:
+
+1. **Native REST** — buffered JSON, SSE streaming, sessions, usage.
+2. **OpenAI Chat Completions** — `tools`, `tool_calls`, real streaming chunks.
+3. **Anthropic Messages** — `tool_use`, `content_block_delta`, `count_tokens`.
+
+The point of the third layer is that existing coding agents — opencode, Claude
+Code, Codex, Cline, Continue, anything on `openai` or `@anthropic-ai/sdk` — can
+use it as a provider without patching their SDKs.
+
+---
+
+## Table of contents
+
+- [Status](#status)
+- [Architecture](#architecture)
+- [Repository layout](#repository-layout)
+- [Quick start](#quick-start)
+- [Configuration](#configuration)
+- [API reference](#api-reference)
+- [Upstream integration](#upstream-integration)
+- [Tool-calling emulation](#tool-calling-emulation)
+- [Coding-agent integration](#coding-agent-integration)
+- [Deployment](#deployment)
+- [Testing](#testing)
+- [Design decisions](#design-decisions)
+- [Failure modes and troubleshooting](#failure-modes-and-troubleshooting)
+- [Limitations](#limitations)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+---
+
+## Status
+
+| area | state |
+|---|---|
+| Native chat (JSON + SSE) | stable |
+| Image generation | stable (`gpt-6-luna`, `gpt-5.4-mini`) |
+| Web search | stable (all accessible models except `mistral-small-2603`) |
+| Sessions / history | stable (in-process) |
+| OpenAI adapter | stable — 36/36 live assertions |
+| Anthropic adapter | stable — 36/36 live assertions |
+| Vendor-SDK round trip | verified with `openai` and `@anthropic-ai/sdk` |
+| Render deployment | blueprint + CLI script ready; **not deployed from this repo** |
+| Docker image | Dockerfile provided; not built in CI |
+
+"Stable" here means *verified against the live upstream at the time of writing*.
+It is an unofficial client: upstream can change without notice.
+
+---
+
+## Architecture
+
+```
+                    ┌──────────────────────────────────────────────┐
+  coding agents     │  opencode · Claude Code · Codex · Cline      │
+  (vendor SDKs)     └───────────────┬──────────────────────────────┘
+                                    │  OpenAI  /v1/chat/completions
+                                    │  Anthropic /v1/messages
+┌───────────────────────────────────▼──────────────────────────────┐
+│  Express app  (server/src/app.js)                                │
+│                                                                  │
+│  auth ─ rate limit ─┬─ /v1/chat        (native JSON + SSE)       │
+│                     ├─ /v1/models      (dual-shape)              │
+│                     ├─ /v1/usage       (quota)                   │
+│                     ├─ /v1/sessions    (in-process history)      │
+│                     ├─ openai.js       (tool_calls + chunks)     │
+│                     └─ anthropic.js    (tool_use + event stream) │
+│                                    │                             │
+│                        toolBridge.js  (protocol + parsing)       │
+└────────────────────────────────────┼─────────────────────────────┘
+                                     │  https, pinned keep-alive agent
+┌────────────────────────────────────▼─────────────────────────────┐
+│  DuckClient  (server/src/duckClient.js)                          │
+│  JSA challenge → proof cache → SSE parse → retry/backoff → quota  │
+└────────────────────────────────────┬─────────────────────────────┘
+                                     │
+                              duck.ai /duckchat/v1/*
+```
+
+Two processes share the same protocol knowledge:
+
+- **Node** (`server/`) is the service.
+- **Python** (`python/`) is the reference client and test bench. It is the
+  fastest way to probe a new upstream behaviour before porting a fix.
+
+---
+
+## Repository layout
+
+```
+.
+├── server/
+│   ├── src/
+│   │   ├── index.js         process entry, graceful shutdown
+│   │   ├── app.js           routes, auth, rate limit, sessions
+│   │   ├── duckClient.js    challenge, headers, SSE, retry, quota
+│   │   ├── toolBridge.js    sentinel protocol, message normalisation
+│   │   ├── openai.js        /v1/chat/completions adapter
+│   │   └── anthropic.js     /v1/messages adapter
+│   ├── test/
+│   │   ├── agents.test.js   36 live assertions, no mocks
+│   │   └── sdk-proof.mjs    vendor-SDK round-trip proof
+│   ├── tools/
+│   │   ├── probe-models.js  chat against named model IDs
+│   │   └── sweep-models.js  enumerate + test every advertised model
+│   ├── .env.example
+│   └── package.json
+├── python/
+│   ├── duck_client.py       reference client (mirrors duckClient.js)
+│   ├── cli.py               chat CLI with spinner, images, sessions
+│   └── solve_challenge.js   JS challenge harness used by the Python path
+├── scripts/
+│   └── deploy-render.sh     Render API deploy trigger + status poll
+├── render.yaml              Render blueprint
+├── Dockerfile               container image for any host
+└── README.md
+```
+
+---
+
+## Quick start
+
+Requirements: **Node ≥ 18** (22 LTS recommended), optional Python ≥ 3.10.
+
+```bash
+cd server
+npm install
+cp .env.example .env        # optional: set API_KEY, PORT
+npm start                   # http://localhost:3000
+```
+
+Smoke test:
+
+```bash
+curl -s http://localhost:3000/health
+curl -s http://localhost:3000/v1/chat \
+  -H 'content-type: application/json' \
+  -d '{"model":"gpt-5.4-mini","messages":[{"role":"user","content":"say hi"}]}'
+```
+
+Streaming:
+
+```bash
+curl -N http://localhost:3000/v1/chat \
+  -H 'content-type: application/json' \
+  -d '{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"count to 3"}]}'
+```
+
+Python client:
+
+```bash
+cd python
+pip install -r requirements.txt
+python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
+```
+
+---
+
+## Configuration
+
+| variable | default | effect |
+|---|---|---|
+| `PORT` | `3000` | listen port |
+| `API_KEY` | unset | when set, `/v1/*` requires `Authorization: Bearer <key>` or `x-api-key: <key>`. `/health` stays open |
+| `RATE_LIMIT_PER_MIN` | `60` | in-process fixed-window limit per `sessionId` (native) or client IP |
+| `TRUST_PROXY` | unset | set `1` behind a reverse proxy so `req.ip` is the real client |
+
+Operational notes:
+
+- The rate limiter, session store, and challenge cache are **in-process**. That
+  is correct for a single container and wrong for serverless.
+- The challenge proof is bound to the TCP connection that solved it; the client
+  pins a keep-alive agent and caches the proof for 180 seconds.
+
+---
+
+## API reference
+
+All request bodies are JSON. All timestamps are Unix milliseconds unless noted.
+
+### `GET /health`
+
+```json
+{ "ok": true, "uptime": 12.34 }
+```
+
+Never requires auth. Use as the platform health check.
+
+---
+
+### `GET /v1/models`
+
+Cached 5 minutes. Dual-shape: OpenAI clients read `id`/`object`/`owned_by`,
+Anthropic clients read `type`/`display_name`.
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "gpt-6-luna",
+      "object": "model",
+      "created": 0,
+      "owned_by": "openai",
+      "type": "model",
+      "display_name": "GPT-6 Luna",
+      "provider": "openai",
+      "hasAccess": true,
+      "webSearch": true,
+      "imageGeneration": true,
+      "supportsImageUpload": true,
+      "supportedReasoningEffort": ["none", "low", "medium"],
+      "accessTier": ["plus", "pro", "internal"],
+      "tools": ["WebSearch", "GenerateImage"]
+    }
+  ]
+}
+```
+
+`hasAccess: false` means the anonymous session receives
+`404 ERR_MODEL_RESTRICTED` when calling that model. `/v1/models` lists what
+upstream *advertises*, not what the anonymous tier can use.
+
+---
+
+### `GET /v1/usage`
+
+```json
+{
+  "object": "usage",
+  "blocked": false,
+  "percentUsed": 0,
+  "resetAt": "2026-12-02T00:00:00.000Z",
+  "windows": []
+}
+```
+
+When the daily window is exhausted upstream returns
+`fixedCostWindowUsage.windows[].isBlocked = true`; the client surfaces
+`blocked: true` and `/v1/chat` fails in ~1 second with
+`429 daily quota exhausted (resets <ISO>)`. It deliberately does **not** spend
+the retry budget on a quota that cannot clear.
+
+---
+
+### `POST /v1/chat` — native, buffered
+
+```bash
+curl -s http://localhost:3000/v1/chat \
+  -H 'content-type: application/json' \
+  -d '{
+    "model": "gpt-5.4-mini",
+    "messages": [{ "role": "user", "content": "say hi" }]
+  }'
+```
+
+```json
+{
+  "object": "chat.completion",
+  "model": "gpt-5.4-mini",
+  "message": { "role": "assistant", "content": "Hi." }
+}
+```
+
+Fields:
+
+| field | type | meaning |
+|---|---|---|
+| `model` | string | any ID from `/v1/models`; defaults to `gpt-5.4-mini` |
+| `messages` | array | `{role: "user" \| "assistant" \| "system", content: string}` |
+| `stream` | bool | emit SSE instead of JSON |
+| `sessionId` | string | replay stored history from `/v1/sessions` |
+| `webSearch` | bool | enable upstream web search |
+| `imageGeneration` | bool | enable upstream image generation |
+| `canUseTools` | bool | forward upstream tool flag |
+| `conversationId` | string | accepted, **no-op** upstream |
+
+`conversationId` is intentionally inert: sending a truthy value in the body makes
+upstream return `400`. Memory is achieved by replaying `messages`.
+
+---
+
+### `POST /v1/chat` — native, streaming
+
+```bash
+curl -N http://localhost:3000/v1/chat \
+  -H 'content-type: application/json' \
+  -d '{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"count to 3"}]}'
+```
+
+```
+data: {"delta":"1"}
+data: {"delta":"\n"}
+data: {"delta":"2"}
+data: {"done":true,"sessionId":"<optional>"}
+```
+
+Image generation emits a dedicated event before completion:
+
+```
+data: {"image":{"mime":"image/jpeg","dataUrl":"data:image/jpeg;base64,/9j/4AAQ..."}}
+```
+
+Images are **inline** in the upstream SSE (`ui-component` event with
+`data.b64Image`). There is no second fetch and no signed URL to expire.
+
+---
+
+### `POST /v1/chat/completions` — OpenAI-compatible
+
+```bash
+curl -s http://localhost:3000/v1/chat/completions \
+  -H "authorization: Bearer $API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{
+    "model": "gpt-5.4-mini",
+    "messages": [{ "role": "user", "content": "Read /etc/hostname" }],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a file from disk",
+        "parameters": {
+          "type": "object",
+          "properties": { "path": { "type": "string" } },
+          "required": ["path"]
+        }
+      }
+    }]
+  }'
+```
+
+```json
+{
+  "id": "chatcmpl-33cc4b0e...",
+  "object": "chat.completion",
+  "created": 1796171141,
+  "model": "gpt-5.4-mini",
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [{
+        "id": "call_22ac471680d11a80923d098f",
+        "type": "function",
+        "function": { "name": "read_file", "arguments": "{\"path\":\"/etc/hostname\"}" }
+      }]
+    },
+    "finish_reason": "tool_calls"
+  }],
+  "usage": { "prompt_tokens": 302, "completion_tokens": 17, "total_tokens": 319 }
+}
+```
+
+Streaming emits standard `chat.completion.chunk` frames, then
+`finish_reason`, then `data: [DONE]`:
+
+```
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+data: {"...","delta":{"content":"Reading"},"finish_reason":null}
+data: {"...","delta":{"tool_calls":[{"index":0,"id":"call_...","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/etc/hostname\"}"}}]},"finish_reason":null}
+data: {"...","delta":{},"finish_reason":"tool_calls"}
+data: [DONE]
+```
+
+`usage` is **estimated** (`ceil(chars / 4)`). Upstream returns no token counts.
+
+Unsupported-but-accepted fields: `temperature`, `top_p`, `max_tokens`, `stop`,
+`presence_penalty`, `frequency_penalty`, `seed`, `response_format`.
+They are ignored, never rejected. Vision/image inputs are not supported.
+
+---
+
+### `POST /v1/messages` — Anthropic-compatible
+
+```bash
+curl -s http://localhost:3000/v1/messages \
+  -H "x-api-key: $API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{
+    "model": "gpt-5.4-mini",
+    "max_tokens": 256,
+    "messages": [{ "role": "user", "content": "Read /etc/hostname" }],
+    "tools": [{
+      "name": "read_file",
+      "description": "Read a file from disk",
+      "input_schema": {
+        "type": "object",
+        "properties": { "path": { "type": "string" } },
+        "required": ["path"]
+      }
+    }]
+  }'
+```
+
+```json
+{
+  "id": "msg_2fd32a905b1ff58c759e5a74",
+  "type": "message",
+  "role": "assistant",
+  "model": "gpt-5.4-mini",
+  "content": [
+    { "type": "tool_use", "id": "toolu_82df510c...", "name": "read_file",
+      "input": { "path": "/etc/hostname" } }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": { "input_tokens": 290, "output_tokens": 17 }
+}
+```
+
+Streaming emits the real event sequence:
+
+```
+event: message_start
+event: content_block_start     ({"type":"text","text":""})
+event: content_block_delta     ({"type":"text_delta","text":"..."})
+event: content_block_stop
+event: content_block_start     ({"type":"tool_use","id":"toolu_...","name":"read_file","input":{}})
+event: content_block_delta     ({"type":"input_json_delta","partial_json":"{\"path\":\"/etc/hostname\"}"})
+event: content_block_stop
+event: message_delta           ({"stop_reason":"tool_use"})
+event: message_stop
+```
+
+`POST /v1/messages/count_tokens` returns `{"input_tokens": <estimate>}` for
+clients that plan a context budget before long turns.
+
+`GET /v1/chat/models` is an OpenAI-shaped alias for harnesses that probe it.
+
+---
+
+### Sessions
+
+```bash
+SID=$(curl -s -X POST localhost:3000/v1/sessions | jq -r .sessionId)
+
+curl -s localhost:3000/v1/chat -H 'content-type: application/json' \
+  -d "{\"model\":\"gpt-5.4-mini\",\"sessionId\":\"$SID\",
+       \"messages\":[{\"role\":\"user\",\"content\":\"my name is Olivia\"}]}"
+
+curl -s localhost:3000/v1/chat -H 'content-type: application/json' \
+  -d "{\"model\":\"gpt-5.4-mini\",\"sessionId\":\"$SID\",
+       \"messages\":[{\"role\":\"user\",\"content\":\"what is my name?\"}]}"
+
+curl -s localhost:3000/v1/sessions/$SID     # messageCount + stored history
+curl -s -X DELETE localhost:3000/v1/sessions/$SID
+```
+
+Sessions are process-local and lost on restart. Coding agents do not need them:
+they resend full history on every request.
+
+---
+
+### Error shapes
+
+| surface | body |
+|---|---|
+| native | `{"error":{"message":"...","type":"DuckError"}}` |
+| OpenAI | `{"error":{"message":"...","type":"upstream_error"}}` |
+| Anthropic | `{"type":"error","error":{"type":"api_error","message":"..."}}` |
+
+Status codes are propagated from upstream (`400`, `404`, `418`, `429`, `5xx`)
+and default to `502` on transport failure.
+
+---
+
+## Upstream integration
+
+### The challenge
+
+`/duckchat/v1/chat` is gated by a `x-vqd-hash-1` JSA challenge:
+
+1. `GET https://duck.ai/` — read `data-version-tag` and `data-version-sha`, join
+   them as `x-fe-version`.
+2. `GET /duckchat/v1/status` with `x-vqd-accept: 1` — the `X-Vqd-Hash-1`
+   response header is `base64(JS)`.
+3. Execute that JS under **jsdom** with faked layout metrics
+   (`offsetWidth/Height`, `scrollHeight`, `clientWidth/Height`,
+   `getBoundingClientRect`) and forced `userAgent` / `appVersion` / `webdriver`.
+4. SHA-256 each `client_hashes` entry → base64, enrich `meta`, emit compact JSON
+   as base64.
+5. Send the proof in `X-Vqd-Hash-1` on `POST /duckchat/v1/chat`.
+
+**The proof is bound to the TCP/TLS connection that minted it.** A new socket
+needs a new challenge. This is why the Node client pins
+`https.Agent({ keepAlive: true, maxSockets: 1 })` per attempt and caches the
+proof for 180 seconds. `fetch`/undici does not guarantee connection reuse and
+will fail with `418 ERR_CHALLENGE`.
+
+### Request body schema
+
+```jsonc
+{
+  "model": "gpt-5.4-mini",
+  "messages": [
+    { "role": "user", "content": [{ "type": "text", "text": "hello" }] },
+    // Assistant history MUST use parts, not a content string:
+    { "role": "assistant", "content": "", "parts": [{ "type": "text", "text": "hi" }] }
+  ],
+  "canUseTools": false,
+  "reasoningEffort": "none",
+  "canUseApproxLocation": null,
+  "canDelegateImageGeneration": null,
+  "canShowGreeting": false
+}
+```
+
+Verified upstream constraints:
+
+| constraint | consequence |
+|---|---|
+| only `user` / `assistant` roles | `role:"system"` → `400 ERR_BAD_REQUEST` |
+| assistant turns require `parts` | assistant `content` string → `400` |
+| alternating roles | consecutive same-role turns → `400` |
+| no `conversationId` in body | truthy value → `400` |
+| no `webSearch` / `imageGeneration` in body | truthy value → `400` |
+| tools travel in headers | `x-duckai-*` below |
+
+### Tool headers
+
+```http
+x-duckai-continuation: resubmit-context
+x-duckai-consent-purposes: user-location,web-search
+x-duckai-tool-approval: web-search
+x-duckai-client-tools: {"version":1,"capabilities":["WebSearch","SearchResults","RelatedSearchTerms"]}
+```
+
+Capabilities: `WebSearch`, `SearchResults`, `RelatedSearchTerms` for web search;
+`GenerateImage` for image generation.
+
+Do **not** send `x-duckai-response-id`: a random UUID returns `400`. Continuation
+is not implemented server-side; history is replayed in the body instead.
+
+### SSE parsing
+
+Upstream frames are `data: {...}`. Text arrives as `{"message":"..."}` deltas.
+Images arrive as a component event:
+
+```json
+{
+  "role": "ui-component",
+  "state": "data",
+  "name": "generate-image",
+  "toolName": "GenerateImage",
+  "data": { "status": "success", "b64Image": "/9j/4AAQ..." }
+}
+```
+
+MIME is sniffed from the base64 prefix (`/9j/` → JPEG, `iVBORw0KGgo` → PNG).
+
+### Retry policy
+
+| status | behaviour |
+|---|---|
+| `200` | stream |
+| `418` | re-run the challenge, retry (proof cache invalidated) |
+| `429` | exponential backoff, base 15 s, capped 90 s, no re-solve |
+| `400`, `404` | fail fast — client/request error, retrying cannot help |
+| `5xx` / transport | retry with backoff |
+| quota blocked | fail fast as `permanent` |
+
+Four attempts total. Jitter is applied to every backoff.
+
+---
+
+## Tool-calling emulation
+
+duck.ai models have **no native function calling**. The adapters synthesise it.
+
+### Protocol
+
+The system preamble describes the available commands and the exact output
+format:
+
+```
+You are the command generator inside an autonomous coding agent.
+To emit a command, output exactly one line and nothing else:
+[[CMD: {"name":"<command_name>","arguments":{...}}]]
+```
+
+A concrete example is appended to the **final user turn**, because models weight
+the last user message most heavily. Without that reinforcement, models answer
+"I can't use tools" even when the preamble explains the format.
+
+### Parsing
+
+`toolBridge.parseToolCalls` scans for the sentinel, walks a balanced-brace JSON
+object (string/escape aware), validates the closing `]]`, strips every span from
+the visible content, and returns:
+
+```js
+{ content: "visible text", toolCalls: [{ id: "call_...", name, arguments: "{...}" }] }
+```
+
+The legacy `[[TOOL_CALL:` prefix is still accepted for older transcripts.
+
+### Streaming safety
+
+A model emitting a sentinel must never leak half of it to the client as text.
+`SentinelFilter` holds back `maxPrefixLength - 1` characters, and once a prefix
+is detected it stops emitting text entirely. Tool calls are then delivered in a
+single valid delta at the end. Both adapters use it.
+
+### Limits (read this before trusting it)
+
+- Parsing is prompt-based. A model that ignores the protocol produces prose, not
+  a tool call; the agent loop stalls on that turn.
+- Multiple simultaneous calls are supported (one sentinel per line) but only the
+  single-call path is covered by the test suite.
+- Arguments are schema-validated by the *client agent*, not by this service.
+
+---
+
+## Coding-agent integration
+
+### opencode
+
+`~/.config/opencode/opencode.json`:
+
+```json
+{
+  "provider": {
+    "duck": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "duck.ai",
+      "options": {
+        "baseURL": "https://your-service.onrender.com/v1",
+        "apiKey": "sk-your-key"
+      },
+      "models": {
+        "gpt-5.4-mini": { "name": "duck gpt-5.4-mini", "tool_call": true }
+      }
+    }
+  }
+}
+```
+
+### Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=https://your-service.onrender.com   # no /v1
+export ANTHROPIC_AUTH_TOKEN=sk-your-key
+export ANTHROPIC_MODEL=gpt-5.4-mini
+export ANTHROPIC_SMALL_FAST_MODEL=gpt-5.4-mini
+claude
+```
+
+The SDK appends `/v1/messages` itself; adding `/v1` to the base URL produces 404.
+
+### Codex
+
+`~/.codex/config.toml`:
+
+```toml
+[model_providers.duck]
+name = "duck.ai"
+base_url = "https://your-service.onrender.com/v1"
+env_key = "DUCK_API_KEY"
+wire_api = "chat"
+```
+
+```bash
+export DUCK_API_KEY=sk-your-key
+codex -c model_provider=duck -c model=gpt-5.4-mini
+```
+
+### Cline / Continue / any OpenAI client
+
+Base URL `.../v1`, API key = `API_KEY`, model = any ID from `/v1/models`.
+Enable function calling / tools in the client.
+
+### Model selection
+
+| model | tools | web | image | notes |
+|---|---|---|---|---|
+| `gpt-5.4-mini` | yes | yes | yes | fastest, best sentinel compliance — default |
+| `gpt-6-luna` | yes | yes | yes | stronger, slower |
+| `claude-haiku-5-5` | yes | yes | no | Anthropic flavour |
+| `tinfoil/gpt-oss-120b` | yes | yes | no | open weights |
+| `tinfoil/gemma4-31b` | yes | yes | no | small |
+| `mistral-small-2603` | no | no | no | text only, fails tool loops |
+| `gpt-5.6-terra`, `gpt-5.6-sol`, `claude-sonnet-5-5`, `claude-opus-5-5` | — | — | — | gated: `404 ERR_MODEL_RESTRICTED` |
+
+Unknown model names are mapped by family: `claude*` → `claude-haiku-5-5`,
+`mistral*` → `mistral-small-2603`, everything else → `gpt-5.4-mini`.
+
+---
+
+## Deployment
+
+### Render (blueprint)
+
+`render.yaml` provisions a Node web service rooted at `server/`:
+
+```yaml
+services:
+  - type: web
+    name: duck-web-api
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm ci --omit=dev
+    startCommand: node src/index.js
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: TRUST_PROXY
+        value: "1"
+```
+
+Steps:
+
+```bash
+git init && git add -A && git commit -m "bilyabits-mrduck"
+git remote add origin git@github.com:<you>/bilyabits-mrduck.git
+git push -u origin main
+```
+
+Then Dashboard → **New → Blueprint** → select the repo. Render generates
+`API_KEY`; copy it from the service environment.
+
+Deploy from the CLI/API once the service exists:
+
+```bash
+export RENDER_API_KEY=rnd_...
+export RENDER_SERVICE_ID=srv-...
+./scripts/deploy-render.sh
+```
+
+The script triggers a deploy, polls until `live`, and exits non-zero on
+`build_failed` / `update_failed`.
+
+### Docker
+
+```bash
+docker build -t bilyabits-mrduck .
+docker run --rm -p 3000:3000 -e API_KEY=sk-local bilyabits-mrduck
+```
+
+The image is `node:22-alpine`, installs production dependencies only, and runs
+as the same entry point.
+
+### Production checklist
+
+- [ ] `API_KEY` set (otherwise anyone can drain the shared quota).
+- [ ] `TRUST_PROXY=1` behind a proxy, so rate limiting sees real client IPs.
+- [ ] `RATE_LIMIT_PER_MIN` lowered (agents burst; 10–20 is realistic).
+- [ ] One instance only — sessions and the challenge cache are process-local.
+- [ ] Health check pointed at `/health`.
+- [ ] Persistent disk not required; nothing is written to disk.
+
+---
+
+## Testing
+
+Both suites run against the **live upstream** — there are no mocks.
+
+### Protocol suite (36 assertions)
+
+```bash
+cd server
+API_KEY=dev-key PORT=3000 npm start &
+API_KEY=dev-key BASE_URL=http://127.0.0.1:3000 npm run test:agents
+```
+
+Coverage:
+
+| section | assertions |
+|---|---|
+| auth + health | 3 |
+| OpenAI model listing | 3 |
+| OpenAI plain chat | 5 |
+| OpenAI tool call (buffered) | 5 |
+| OpenAI tool call (streamed) | 5 |
+| Anthropic plain messages | 5 |
+| Anthropic `tool_use` (buffered) | 5 |
+| Anthropic `tool_use` (streamed) | 6 |
+
+Last full run: **36 passed, 0 failed**.
+
+### Vendor SDK proof
+
+```bash
+cd server
+npm i --no-save openai @anthropic-ai/sdk
+API_KEY=dev-key BASE_URL=http://127.0.0.1:3000 npm run test:sdk
+```
+
+What it proves, in order:
+
+1. `openai.models.list()` parses the listing.
+2. `openai.chat.completions.create({ stream: true, tools })` yields a valid
+   `tool_calls` delta with parseable arguments.
+3. A `role:"tool"` result round-trips and the model answers from it.
+4. `anthropic.messages.create({ tools })` yields a `tool_use` block with
+   `stop_reason: "tool_use"`.
+5. A `tool_result` block round-trips through `messages.stream()`.
+
+Last run: **all five passed**.
+
+### Model probing
+
+```bash
+cd server
+node tools/sweep-models.js            # every advertised model
+node tools/probe-models.js gpt-6-luna # specific IDs
+```
+
+### Known-flaky upstream behaviour
+
+- `418 ERR_CHALLENGE` can persist across all four attempts during rapid
+  back-to-back runs and self-clears after a cooldown.
+- `429 ERR_RATE_LIMIT` is per-IP and short-window; space heavy test runs out.
+- Daily quota is per-IP; `/v1/usage` is the source of truth.
+
+---
+
+## Design decisions
+
+**Tools in headers, not the body.** The web bundle shows the tool capability
+negotiation in `x-duckai-*` headers. Truthy `webSearch` / `imageGeneration` in
+the body return `400`.
+
+**Replay history instead of a conversation ID.** `conversationId` is rejected
+when truthy; the durable continuation API is not replicated. Sessions in this
+service simply resend `messages`, which is also what agents do natively.
+
+**One pinned connection per attempt.** The JSA proof is socket-bound. Reusing an
+agent across attempts fails; a fresh agent per request works but costs a
+handshake. The compromise: cache the proof for 180 s and reuse the same agent
+for the cached window.
+
+**Fail fast on `400`/`404`.** Retrying a malformed request burns quota and time.
+Only `418`, `429`, and `5xx` are retryable.
+
+**Quota errors are `permanent`.** A blocked daily window cannot clear within a
+backoff window. Surfacing it in ~1 s beats 90 s of pointless retries.
+
+**Sentinel protocol over JSON mode.** Upstream has no function calling and no
+guaranteed JSON mode. A line-oriented sentinel is the most parseable format a
+plain chat model will actually emit, and it survives prose around it.
+
+**Reinforce the protocol on the last user turn.** Models systematically refuse
+("I can't use tools") when the instruction only appears in a system preamble.
+The final-turn example is load-bearing, not decoration.
+
+**Normalise messages in one place.** `toDuckMessages` (adapters) and `toParts`
+(native client) enforce the same upstream schema: no `system` role, `parts` for
+assistant history, merged consecutive roles. This was derived from three
+separate `400`s, each reproducible.
+
+---
+
+## Failure modes and troubleshooting
+
+| symptom | cause | fix |
+|---|---|---|
+| `418 ERR_CHALLENGE` repeatedly | proof/connection mismatch or upstream throttle | wait 60 s; confirm keep-alive agent isn't reused across proofs |
+| `400 ERR_BAD_REQUEST` on multi-turn | assistant turn sent as `content` string, or consecutive same-role turns | use `parts`, merge roles (already handled) |
+| `400` with `role:"system"` | upstream rejects system turns | fold into the first user turn |
+| `404 ERR_MODEL_RESTRICTED` | model advertised but gated | pick a model with `hasAccess: true` |
+| `429 daily quota exhausted` | per-IP daily window spent | wait for `resetAt` from `/v1/usage` |
+| blank reply in CLI without `--stream` | server returns JSON, not SSE | fixed: buffered branch reads `message.content` |
+| model replies "I can't use tools" | protocol missing from final user turn | fixed: `injectToolDirective` |
+| agent stalls after a tool result | 400 from assistant-history schema | fixed: `parts` normalisation |
+| Claude Code 404 | `ANTHROPIC_BASE_URL` includes `/v1` | drop the suffix |
+| `zsh: no such event` | shell history expansion on `!` or `?` | single-quote prompts |
+| image prompt returns text | model didn't call the tool | phrase it explicitly: "Generate an image of ..." |
+
+---
+
+## Limitations
+
+- **Unofficial.** No SLA, no contract, no stability guarantee. Upstream schema
+  changes will break this; the Python client exists to diagnose them quickly.
+- **Quota.** The anonymous tier is per-IP and small. Coding agents are the
+  highest-consumption workload possible; a real session can exhaust the daily
+  window in under an hour.
+- **No native tool calling.** Emulation is reliable on `gpt-5.4-mini` and
+  `gpt-6-luna`, but it is probabilistic by construction.
+- **No vision input**, no JSON mode, no exact token accounting.
+- **Single process.** Sessions, rate limiting, and the proof cache do not
+  survive restarts or scale horizontally.
+- **Context ceiling** is undocumented; long agent histories will truncate.
+- **Terms of service.** This is an unofficial client for a consumer product.
+  Use it for personal/private work; redistributing it as a paid service is both
+  against upstream terms and technically fragile.
+
+---
+
+## Roadmap
+
+- [ ] Redis-backed sessions and rate limiting for multi-instance deploys.
+- [ ] Streaming tool-call deltas incrementally instead of at end-of-turn.
+- [ ] `response_format: json_object` via prompt-level JSON enforcement.
+- [ ] Vision input passthrough (upstream supports image upload on some models).
+- [ ] Metrics endpoint (latency, retry counts, quota state).
+- [ ] Docker Compose with an optional Redis sidecar.
+- [ ] CI: run `test:agents` against a mocked upstream, `test:sdk` on a schedule.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+Not affiliated with DuckDuckGo. "DuckDuckGo", "duck.ai", and model names are
+trademarks of their respective owners. Use at your own discretion and within
+upstream terms.

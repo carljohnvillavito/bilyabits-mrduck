@@ -1,0 +1,12 @@
+{
+  "name": "duck-solver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "jsdom runner for the duck.ai jsa challenge",
+  "main": "solve_challenge.js",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "jsdom": "^31.0.1"
+  }
+}

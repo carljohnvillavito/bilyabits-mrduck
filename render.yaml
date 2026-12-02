@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: duck-web-api
+    runtime: node
+    plan: free
+    region: oregon
+    rootDir: server
+    buildCommand: npm ci --omit=dev
+    startCommand: node src/index.js
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: NODE_VERSION
+        value: "22.11.0"
+      - key: NODE_ENV
+        value: production
+      # Render generates a strong key; clients must send
+      # `Authorization: Bearer <API_KEY>` or `x-api-key: <API_KEY>`.
+      - key: API_KEY
+        generateValue: true
+      # Render terminates TLS in front of the app.
+      - key: TRUST_PROXY
+        value: "1"
+      - key: RATE_LIMIT_PER_MIN
+        value: "60"

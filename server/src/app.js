@@ -1,0 +1,259 @@
+const express = require("express");
+const crypto = require("crypto");
+const cors = require("cors");
+const { DuckClient, DuckError } = require("./duckClient");
+const { mountOpenAI } = require("./openai");
+const { mountAnthropic } = require("./anthropic");
+
+const MODELS_TTL = 5 * 60 * 1000;
+const DEFAULT_MODEL = "gpt-5.4-mini";
+const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 60);
+
+// Session store for maintaining chat context (in-memory, swap for Redis in production)
+const sessions = new Map();
+
+function createApp() {
+  const app = express();
+  if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
+  app.use(cors());
+  app.use(express.json({ limit: "1mb" }));
+
+  // Optional bearer-key gate. Set API_KEY on Render (or locally) to keep a
+  // public deployment from draining the shared duck.ai quota. Accepts both
+  // `Authorization: Bearer <key>` (OpenAI clients) and `x-api-key` (Anthropic).
+  const API_KEY = process.env.API_KEY || "";
+  app.use((req, res, next) => {
+    if (!API_KEY || req.path === "/health") return next();
+    const auth = req.headers.authorization || "";
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    const headerKey = String(req.headers["x-api-key"] || "").trim();
+    if (bearer === API_KEY || headerKey === API_KEY) return next();
+    return res.status(401).json({
+      error: {
+        message: "invalid API key",
+        type: "authentication_error",
+        code: "invalid_api_key",
+      },
+    });
+  });
+
+  // Rate limiter using clientId for per-session limits when provided
+  const hits = new Map();
+  app.use((req, res, next) => {
+    if (req.path === "/health") return next();
+    const now = Date.now();
+    const key = req.body?.sessionId || req.ip || "unknown";
+    let entry = hits.get(key);
+    if (!entry || now >= entry.resetAt) {
+      entry = { count: 0, resetAt: now + 60_000 };
+      hits.set(key, entry);
+    }
+    entry.count += 1;
+    if (entry.count > RATE_LIMIT) {
+      res.setHeader("Retry-After", Math.ceil((entry.resetAt - now) / 1000));
+      return res.status(429).json({ error: { message: "rate limit exceeded", type: "RateLimit" } });
+    }
+    next();
+  });
+  // Keep the map from growing unbounded under many distinct clients.
+  const sweeper = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of hits) if (now >= v.resetAt) hits.delete(k);
+  }, 60_000);
+  sweeper.unref?.();
+
+  const client = new DuckClient();
+  let modelsCache = { at: 0, data: null };
+
+  const fail = (res, err) => {
+    const status = err instanceof DuckError && err.status ? err.status : 502;
+    res.status(status).json({ error: { message: err.message, type: err.name || "error" } });
+  };
+
+  app.get("/health", (_req, res) => res.json({ ok: true, uptime: process.uptime() }));
+
+  // Session management endpoints
+  app.post("/v1/sessions", (req, res) => {
+    const sessionId = crypto.randomBytes(16).toString("hex");
+    sessions.set(sessionId, { createdAt: Date.now(), messageCount: 0 });
+    res.status(201).json({ sessionId, object: "session" });
+  });
+
+  app.get("/v1/sessions/:sessionId", (req, res) => {
+    const session = sessions.get(req.params.sessionId);
+    if (!session) return res.status(404).json({ error: { message: "session not found" } });
+    res.json({ sessionId: req.params.sessionId, ...session, object: "session" });
+  });
+
+  app.delete("/v1/sessions/:sessionId", (req, res) => {
+    const existed = sessions.delete(req.params.sessionId);
+    if (!existed) return res.status(404).json({ error: { message: "session not found" } });
+    res.json({ sessionId: req.params.sessionId, object: "session", deleted: true });
+  });
+
+  app.get("/v1/models", async (_req, res) => {
+    try {
+      if (modelsCache.data && Date.now() - modelsCache.at < MODELS_TTL) {
+        return res.json({ object: "list", data: modelsCache.data });
+      }
+      const raw = await client.models();
+      const data = raw.map((m) => ({
+        ...m,
+        object: "model",
+        created: 0,
+        owned_by: m.provider || "duck.ai",
+        // Anthropic clients read `type` + `display_name`; harmless for OpenAI.
+        type: "model",
+        display_name: m.name || m.id,
+      }));
+      modelsCache = { at: Date.now(), data };
+      res.json({ object: "list", data });
+    } catch (err) {
+      fail(res, err);
+    }
+  });
+
+  app.get("/v1/usage", async (_req, res) => {
+    try {
+      const quota = await client.usage();
+      res.json({ object: "usage", ...quota });
+    } catch (err) {
+      fail(res, err);
+    }
+  });
+
+  app.post("/v1/chat", async (req, res) => {
+    const body = req.body || {};
+    const model = typeof body.model === "string" && body.model ? body.model : DEFAULT_MODEL;
+    const messages = body.messages;
+    const sessionId = body.sessionId;
+    const stream = body.stream === true;
+    const conversationId = body.conversationId;
+    const webSearch = body.webSearch === true;
+    const imageGeneration = body.imageGeneration === true;
+    const canUseTools = body.canUseTools === true;
+
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: { message: "messages must be a non-empty array" } });
+    }
+    for (const m of messages) {
+      const okRole = m && ["user", "assistant", "system"].includes(m.role);
+      if (!okRole || typeof m.content !== "string") {
+        return res.status(400).json({
+          error: { message: "each message needs role user|assistant|system and string content" },
+        });
+      }
+    }
+
+    // Session context management - build message history from session
+    let sessionMessages = [];
+    if (sessionId) {
+      const session = sessions.get(sessionId);
+      if (session) {
+        sessionMessages = session.messages || [];
+        sessions.set(sessionId, { ...session, messageCount: (session.messageCount || 0) + 1 });
+      }
+    }
+
+    // Combine session context with new messages
+    const effectiveMessages = [...sessionMessages, ...messages];
+
+    if (!stream) {
+      try {
+        const images = [];
+        const text = await client.chat(model, effectiveMessages, {
+          conversationId,
+          webSearch,
+          imageGeneration,
+          canUseTools,
+          onImage: (img) => images.push(img),
+        });
+        // Store updated conversation in session
+        if (sessionId) {
+          const session = sessions.get(sessionId);
+          if (session) {
+            sessions.set(sessionId, {
+              ...session,
+              messages: effectiveMessages,
+            });
+          }
+        }
+        const payload = {
+          object: "chat.completion",
+          model,
+          message: { role: "assistant", content: text },
+          sessionId: sessionId || undefined,
+        };
+        if (images.length) {
+          payload.images = images.map((im) => ({
+            mime: im.mime,
+            title: im.title,
+            dataUrl: `data:${im.mime};base64,${im.b64}`,
+            b64: im.b64,
+          }));
+        }
+        return res.json(payload);
+      } catch (err) {
+        return fail(res, err);
+      }
+    }
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    if (res.flushHeaders) res.flushHeaders();
+
+    // req 'close' fires once the buffered body is consumed; watch the response
+    // instead so we only stop when the client actually goes away.
+    let gone = false;
+    res.on("close", () => {
+      gone = true;
+    });
+    let fullResponse = "";
+    try {
+      for await (const chunk of client.stream(model, effectiveMessages, {
+        conversationId,
+        webSearch,
+        imageGeneration,
+        canUseTools,
+        onImage: (img) => {
+          if (gone || res.writableEnded) return;
+          res.write(
+            `data: ${JSON.stringify({
+              image: {
+                mime: img.mime,
+                title: img.title,
+                dataUrl: `data:${img.mime};base64,${img.b64}`,
+              },
+            })}\n\n`
+          );
+        },
+      })) {
+        if (gone || res.writableEnded) break;
+        fullResponse += chunk;
+        res.write(`data: ${JSON.stringify({ delta: chunk })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ done: true, sessionId: sessionId || undefined })}\n\n`);
+      // Store conversation in session
+      if (sessionId) {
+        const session = sessions.get(sessionId);
+        if (session) {
+          sessions.set(sessionId, { ...session, messages: effectiveMessages });
+        }
+      }
+    } catch (err) {
+      res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
+    } finally {
+      res.end();
+    }
+  });
+
+  // Coding-agent protocol surfaces. Mounted last so the native endpoints above
+  // (rich /v1/models, sessions, usage) win any path collision.
+  mountOpenAI(app, client);
+  mountAnthropic(app, client);
+
+  return app;
+}
+
+module.exports = { createApp };

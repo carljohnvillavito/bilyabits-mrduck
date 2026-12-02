@@ -1,0 +1,22 @@
+{
+  "name": "duck-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Scraped REST API for DuckDuckGo AI Chat (duck.ai)",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test:agents": "node test/agents.test.js",
+    "test:sdk": "node test/sdk-proof.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "jsdom": "^31.0.1"
+  }
+}

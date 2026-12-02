@@ -1,0 +1,268 @@
+import argparse
+import base64
+import json
+import sys
+import threading
+import itertools
+import time
+import select
+import os
+
+from duck_client import DuckClient, DuckError
+
+_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+
+
+def save_image(img: dict, outdir: str, idx: int) -> str:
+    """Write a base64 image part to disk and return the path."""
+    ext = _EXT.get(img.get("mime", "image/jpeg"), "jpg")
+    os.makedirs(outdir, exist_ok=True)
+    path = os.path.join(outdir, f"duck_{int(time.time() * 1000)}_{idx}.{ext}")
+    with open(path, "wb") as f:
+        f.write(base64.b64decode(img["b64"]))
+    print(f"[image saved: {path}]", file=sys.stderr)
+    return path
+
+
+def loading_animation(stop_event):
+    """TTY spinner on stderr, so it can never overwrite the answer on stdout."""
+    if not sys.stderr.isatty():
+        # Non-interactive: emit nothing rather than carriage-return noise.
+        stop_event.wait()
+        return
+    frames = itertools.cycle(["|", "/", "-", "\\"])
+    dot_cycle = itertools.cycle(["", ".", "..", "..."])
+    while not stop_event.is_set():
+        sys.stderr.write(f"\r {next(frames)} Working on it{next(dot_cycle)}    ")
+        sys.stderr.flush()
+        stop_event.wait(0.1)
+    sys.stderr.write("\r\033[K")
+    sys.stderr.flush()
+
+
+class Spinner:
+    """Start/stop guard so the animation is fully dead before the answer writes."""
+
+    def __init__(self):
+        self._stop = threading.Event()
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def start(self):
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=loading_animation, args=(self._stop,), daemon=True
+            )
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._stop.set()
+            t = self._thread
+        if t:
+            t.join(timeout=2)
+        with self._lock:
+            self._thread = None
+
+
+def stream_to_stdout(chunks, spinner):
+    """Print a stream, stopping the spinner before the first byte of answer."""
+    got = False
+    try:
+        for chunk in chunks:
+            if not got:
+                spinner.stop()
+                got = True
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+    finally:
+        if not got:
+            spinner.stop()
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def run(args: argparse.Namespace) -> int:
+    client = DuckClient()
+    spinner = Spinner()
+    start_spinner = spinner.start
+    stop_spinner = spinner.stop
+
+    try:
+        if args.cmd == "models":
+            print(json.dumps(client.models(), indent=2))
+            return 0
+
+        # Session handling via local server
+        session_id = None
+        if args.session_id:
+            session_id = args.session_id
+        elif args.session_start:
+            import httpx
+            r = httpx.post(f"{API_URL}/v1/sessions", json={}, timeout=30)
+            if r.status_code == 201:
+                session_id = r.json().get("sessionId")
+                print(f"session: {session_id}", file=sys.stderr)
+            else:
+                print(f"session error: {r.status_code}", file=sys.stderr)
+                return 1
+
+        messages: list[dict] = []
+        if args.system:
+            messages.append({"role": "system", "content": args.system})
+        messages.append({"role": "user", "content": args.prompt})
+
+        # Build chat options
+        outdir = args.out
+        saved: list[str] = []
+        counter = {"n": 0}
+
+        def on_image(img):
+            counter["n"] += 1
+            saved.append(save_image(img, outdir, counter["n"]))
+
+        chat_options = {
+            "conversationId": args.conversation_id,
+            "webSearch": args.web_search,
+            "imageGeneration": args.image_generation,
+            "canUseTools": args.can_use_tools,
+            "onImage": on_image,
+        }
+
+        # Use local server endpoint if session provided
+        if session_id:
+            import httpx
+
+            body = {
+                "model": args.model,
+                "messages": messages,
+                "sessionId": session_id,
+                "stream": args.stream,
+                "conversationId": args.conversation_id,
+                "webSearch": args.web_search,
+                "imageGeneration": args.image_generation,
+                "canUseTools": args.can_use_tools,
+            }
+
+            if args.json:
+                start_spinner()
+                r = httpx.post(f"{API_URL}/v1/chat", json=body, timeout=240)
+                stop_spinner()
+                data = r.json()
+                # Save inline images, then strip base64 to keep output readable
+                for i, im in enumerate(data.get("images", []) or []):
+                    save_image(im, outdir, i + 1)
+                    im.pop("b64", None)
+                    im.pop("dataUrl", None)
+                print(json.dumps(data, indent=2))
+            else:
+                if args.stream:
+                    start_spinner()
+                    with httpx.stream("POST", f"{API_URL}/v1/chat", json=body, timeout=240) as r:
+                        for line in r.iter_lines():
+                            if line.startswith("data:"):
+                                data = line[5:].strip()
+                                if data == "[DONE]":
+                                    break
+                                try:
+                                    ev = json.loads(data)
+                                except json.JSONDecodeError:
+                                    continue
+                                if "delta" in ev:
+                                    stop_spinner()
+                                    sys.stdout.write(ev["delta"])
+                                    sys.stdout.flush()
+                                elif "error" in ev:
+                                    stop_spinner()
+                                    print(f"duck error: {ev['error']}", file=sys.stderr)
+                                elif "image" in ev:
+                                    im = ev["image"]
+                                    url = im.get("dataUrl", "")
+                                    if url.startswith("data:"):
+                                        b64 = url.split(",", 1)[1]
+                                        counter["n"] += 1
+                                        save_image({"b64": b64, "mime": im.get("mime", "image/jpeg")}, outdir, counter["n"])
+                    stop_spinner()
+                    print()
+                else:
+                    # Non-stream: the server answers with one JSON document.
+                    start_spinner()
+                    r = httpx.post(f"{API_URL}/v1/chat", json=body, timeout=240)
+                    stop_spinner()
+                    data = r.json()
+                    if "error" in data:
+                        msg = (data.get("error") or {}).get("message", "request failed")
+                        print(f"duck error: {msg}", file=sys.stderr)
+                        return 1
+                    for im in data.get("images", []) or []:
+                        counter["n"] += 1
+                        save_image(im, outdir, counter["n"])
+                    sys.stdout.write((data.get("message") or {}).get("content", ""))
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+        else:
+            # Direct duck.ai call
+            if args.json:
+                images: list[dict] = []
+                chat_options["onImage"] = lambda im: (images.append(im), on_image(im))
+                start_spinner()
+                text = client.chat(args.model, messages, options=chat_options)
+                stop_spinner()
+                print(json.dumps({
+                    "model": args.model,
+                    "message": text,
+                    "images": [{"mime": im["mime"], "b64_len": len(im["b64"])} for im in images],
+                }, indent=2))
+            else:
+                start_spinner()
+                stream_to_stdout(
+                    client.stream(args.model, messages, options=chat_options), spinner
+                )
+
+        return 0
+    except DuckError as e:
+        stop_spinner()
+        print(f"duck error: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        stop_spinner()
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+
+
+API_URL = "http://localhost:3000"
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="duck", description="Duck.ai scraper CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("models", help="list available duck.ai models")
+
+    c = sub.add_parser("chat", help="send a prompt")
+    c.add_argument("prompt")
+    c.add_argument("-m", "--model", default="gpt-5.4-mini")
+    c.add_argument("-s", "--system", default=None)
+    c.add_argument("--json", action="store_true", help="buffer and print JSON")
+    c.add_argument("--stream", action="store_true", help="stream text response via local server")
+    c.add_argument("--session-start", action="store_true", help="create new session on localhost:3000")
+    c.add_argument("--session-id", type=str, help="session ID from /v1/sessions")
+    c.add_argument("--conversation-id", type=str, help="conversation ID for memory")
+    c.add_argument("--web-search", action="store_true", help="enable web search tool")
+    c.add_argument("--image-generation", action="store_true", help="enable image generation tool")
+    c.add_argument("--can-use-tools", action="store_true", help="allow tool usage")
+    c.add_argument("--out", default=".", help="directory to save generated images (default: .)")
+
+    args = p.parse_args()
+    try:
+        sys.exit(run(args))
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
