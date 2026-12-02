@@ -1,6 +1,7 @@
 const https = require("https");
 const crypto = require("crypto");
 const { JSDOM } = require("jsdom");
+const { HttpsProxyAgent } = require("https-proxy-agent");
 
 const UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
@@ -12,6 +13,17 @@ const UA =
 // serves the identical /duckchat/v1 surface, so the host is configurable.
 const BASE = (process.env.DUCK_BASE || "https://duck.ai").replace(/\/+$/, "");
 const HOST = new URL(BASE).hostname;
+
+// Optional egress proxy. Needed on hosts whose datacenter range the CDN drops:
+// the proxy must offer a sticky session, because the JSA proof is bound to the
+// TCP connection and a rotating residential exit invalidates it mid-flight.
+const PROXY_URL = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.DUCK_PROXY || "";
+
+function makeAgent(maxSockets) {
+  const opts = { keepAlive: true, maxSockets };
+  if (PROXY_URL) return new HttpsProxyAgent(PROXY_URL, opts);
+  return new https.Agent(opts);
+}
 
 const b64 = (buf) => Buffer.from(buf).toString("base64");
 const sha256b64 = (s) => b64(crypto.createHash("sha256").update(s).digest());
@@ -156,7 +168,7 @@ class DuckClient {
 
   _getAgent() {
     if (!this._agent || this._agent.destroyed) {
-      this._agent = new https.Agent({ keepAlive: true, maxSockets: 2 });
+      this._agent = makeAgent(2);
     }
     return this._agent;
   }
@@ -278,7 +290,7 @@ class DuckClient {
   }
 
   async models() {
-    const agent = new https.Agent({ keepAlive: true, maxSockets: 1 });
+    const agent = makeAgent(1);
     try {
       await this._bootstrap(agent);
       const st = await this._request(

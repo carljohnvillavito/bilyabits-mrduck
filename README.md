@@ -171,6 +171,8 @@ python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 | `API_KEY` | unset | when set, `/v1/*` requires `Authorization: Bearer <key>` or `x-api-key: <key>`. `/health` stays open |
 | `RATE_LIMIT_PER_MIN` | `60` | in-process fixed-window limit per `sessionId` (native) or client IP |
 | `TRUST_PROXY` | unset | set `1` behind a reverse proxy so `req.ip` is the real client |
+| `DUCK_BASE` | `https://duck.ai` | upstream origin; `https://duckduckgo.com` serves the same `/duckchat/v1` surface |
+| `HTTPS_PROXY` | unset | egress proxy (also `DUCK_PROXY`). Must be **sticky** — see [Egress](#egress-the-real-constraint) |
 
 Operational notes:
 
@@ -739,6 +741,39 @@ export RENDER_SERVICE_ID=srv-...
 
 The script triggers a deploy, polls until `live`, and exits non-zero on
 `build_failed` / `update_failed`.
+
+### Egress — the real constraint
+
+The upstream CDN silently drops TCP SYNs from datacenter ranges. Measured with
+`GET /diag/upstream` (API-key gated) from inside the container:
+
+| origin | DNS | HTTPS GET to `duck.ai` |
+|---|---|---|
+| residential/mobile IP | ok | `200` in ~450 ms |
+| Render, Oregon (GCP) | ok | `socket timeout` at 8 s |
+| Render, Singapore (GCP) | ok | `socket timeout` at 8 s |
+| Render, Oregon → `api.github.com` | ok | `200` in 238 ms |
+
+DNS resolves and general egress works, so this is a source-IP block, not a code
+or network-stack fault. A blocked deployment still answers `/health` and rejects
+bad keys with `401`; only calls that reach upstream hang.
+
+Three ways to land on a working path:
+
+1. **Tunnel to a residential origin** (verified). Run the server on a
+   residential line or a phone and expose it with `cloudflared`; outbound
+   requests keep the residential IP. `cloudflared tunnel --url http://localhost:3000`
+   for a throwaway hostname, a named tunnel for a stable one.
+2. **Egress proxy** (code path verified). Set `HTTPS_PROXY` to a proxy with a
+   **sticky session**; `makeAgent()` routes every request through
+   `https-proxy-agent`. Rotating exits break the challenge, because the proof is
+   bound to the TCP connection that minted it.
+3. **A host that isn't blocked.** Unproven for any provider — test it in five
+   minutes with `/diag/upstream?host=duck.ai` before committing to the platform.
+
+Cloudflare Workers cannot run this service: the challenge solver needs a DOM
+(jsdom), the free plan allows 10 ms CPU and 128 MB, and the proof requires a
+connection the runtime does not let you pin.
 
 ### Docker
 
