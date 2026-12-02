@@ -1,6 +1,8 @@
 const express = require("express");
 const crypto = require("crypto");
 const cors = require("cors");
+const https = require("https");
+const dns = require("dns").promises;
 const { DuckClient, DuckError } = require("./duckClient");
 const { mountOpenAI } = require("./openai");
 const { mountAnthropic } = require("./anthropic");
@@ -71,6 +73,44 @@ function createApp() {
   };
 
   app.get("/health", (_req, res) => res.json({ ok: true, uptime: process.uptime() }));
+
+  // Reachability probe for the upstream host, behind the same API key gate as
+  // the rest of /v1. Exists because "the request hangs" is indistinguishable
+  // between DNS, blocked egress, and a slow upstream from the outside.
+  app.get("/diag/upstream", async (_req, res) => {
+    const out = {};
+    const t0 = Date.now();
+    try {
+      out.dns = {
+        ms: Date.now() - t0,
+        addrs: await Promise.race([
+          dns.lookup("duck.ai", { all: true }),
+          new Promise((_r, reject) =>
+            setTimeout(() => reject(Object.assign(new Error("dns timeout"), { code: "EDNSTIMEOUT" })), 5000),
+          ),
+        ]),
+      };
+    } catch (err) {
+      out.dns = { ms: Date.now() - t0, error: err.code || err.message };
+    }
+    out.get = await new Promise((resolve) => {
+      const started = Date.now();
+      const req = https.get(
+        { host: "duck.ai", path: "/", timeout: 8000, headers: { "user-agent": "Mozilla/5.0" } },
+        (r) => {
+          r.resume();
+          r.on("end", () => resolve({ status: r.statusCode, ms: Date.now() - started }));
+          r.on("error", (e) => resolve({ error: e.code || e.message, ms: Date.now() - started }));
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy();
+        resolve({ error: "socket timeout", ms: Date.now() - started });
+      });
+      req.on("error", (e) => resolve({ error: e.code || e.message, ms: Date.now() - started }));
+    });
+    res.json(out);
+  });
 
   // Session management endpoints
   app.post("/v1/sessions", (req, res) => {
