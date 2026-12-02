@@ -1,0 +1,55 @@
+# Two containers, one public hostname:
+#   api     - the duck-web-api server, never published to the host
+#   tunnel  - cloudflared holding an outbound connection to Cloudflare's edge
+#
+# The tunnel is what makes the deployment reachable, and it is also why the
+# egress IP matters: outbound model calls leave from *this* host's address, not
+# from Cloudflare. A datacenter host (VPS, cloud VM) is blocked by the upstream
+# CDN, so this file is for a residential line or a host with HTTPS_PROXY set.
+#
+#   API_KEY=sk-local TUNNEL_TOKEN=eyJ... docker compose up -d --build
+#
+# TUNNEL_TOKEN comes from a named tunnel:
+#   cloudflared tunnel create bilyabits-mrduck
+#   cloudflared tunnel token bilyabits-mrduck
+# and the tunnel's public hostname must map to http://api:7860 in the
+# Cloudflare Zero Trust dashboard (Networks -> Tunnels -> Public Hostname).
+
+services:
+  api:
+    build:
+      context: .
+    restart: unless-stopped
+    environment:
+      API_KEY: ${API_KEY:?set API_KEY in the environment or a .env file}
+      NODE_ENV: production
+      PORT: "7860"
+      # cloudflared is in front of the app, so trust its forwarded headers or
+      # every client shares one rate-limit bucket.
+      TRUST_PROXY: "1"
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+      DUCK_MAX_PROMPT_CHARS: ${DUCK_MAX_PROMPT_CHARS:-19000}
+      DUCK_MAX_SYSTEM_CHARS: ${DUCK_MAX_SYSTEM_CHARS:-5000}
+      # Sticky residential egress. Rotating exits break the challenge proof.
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      DUCK_PROXY: ${DUCK_PROXY:-}
+    expose:
+      - "7860"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:7860/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    # No ports: block. The only route in is the tunnel.
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN (cloudflared tunnel token <name>)}
+    depends_on:
+      api:
+        condition: service_healthy
+    # cloudflared dials out, so it needs no inbound ports either.
