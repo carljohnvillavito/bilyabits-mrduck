@@ -12,6 +12,10 @@ const {
   estimateTokens,
   flattenContent,
   injectToolDirective,
+  promptBudget,
+  contentChars,
+  trimSystem,
+  fitMessages,
 } = require("./toolBridge");
 
 const KNOWN_MODELS = new Set([
@@ -35,11 +39,25 @@ function completionId() {
   return `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
 }
 
-/** Merge a tool prompt into the message list as a leading system message. */
-function withToolSystem(messages, tools) {
-  const prompt = buildToolPrompt(tools, "openai");
-  if (!prompt) return messages;
-  return [{ role: "system", content: prompt }, ...(messages || [])];
+/**
+ * Keep caller-supplied system messages inside the upstream character ceiling.
+ * Tools and the conversation are charged first; system text absorbs the trim.
+ */
+function fitSystem(messages) {
+  const list = (messages || []).map((m) => ({ ...m }));
+  if (contentChars(list) <= promptBudget()) return list;
+  const systems = list.filter((m) => m && m.role === "system");
+  if (!systems.length) return list;
+  const rest = contentChars(list.filter((m) => !m || m.role !== "system"));
+  const share = Math.max(600, Math.floor(Math.max(1200, promptBudget() - rest) / systems.length));
+  for (const m of systems) {
+    const text = flattenContent(m.content);
+    m.content = trimSystem(text, share);
+    if (String(m.content).length !== text.length) {
+      console.log(`[prompt] system ${text.length} -> ${String(m.content).length} chars (budget ${promptBudget()})`);
+    }
+  }
+  return list;
 }
 
 function openaiError(res, status, message, type = "upstream_error") {
@@ -56,8 +74,16 @@ function mountOpenAI(app, client) {
 
     const useTools = tools.length > 0 && toolChoice !== "none";
     const baseMessages = useTools ? injectToolDirective(body.messages, tools) : body.messages || [];
-    const messages = useTools ? withToolSystem(baseMessages, tools) : baseMessages;
-    const duckMessages = toDuckMessages(messages, "openai");
+    const toolPrompt = useTools ? buildToolPrompt(tools, "openai") : "";
+    const messages = fitSystem(baseMessages);
+    let duckMessages = toDuckMessages(messages, "openai");
+    // Same rule as the Anthropic surface: the catalog rides at the end so a
+    // context trim cannot delete the protocol.
+    if (toolPrompt && duckMessages.length) {
+      const last = duckMessages[duckMessages.length - 1];
+      last.content = `${last.content}\n\n${toolPrompt}`;
+    }
+    duckMessages = fitMessages(duckMessages);
 
     const opts = {
       webSearch: body.duck_web_search === true,

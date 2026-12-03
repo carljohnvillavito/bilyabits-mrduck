@@ -8,17 +8,49 @@ const { mountOpenAI } = require("./openai");
 const { mountAnthropic } = require("./anthropic");
 
 const MODELS_TTL = 5 * 60 * 1000;
+// Anthropic's list schema wants a timestamp per model; upstream publishes none,
+// so every model carries the same honest constant instead of a fake release date.
+const MODEL_CREATED_AT = "2025-01-01T00:00:00Z";
 const DEFAULT_MODEL = "gpt-5.4-mini";
 const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 60);
 
 // Session store for maintaining chat context (in-memory, swap for Redis in production)
 const sessions = new Map();
 
-function createApp() {
+function createApp({ client: injectedClient } = {}) {
   const app = express();
   if (process.env.TRUST_PROXY === "1") app.set("trust proxy", 1);
   app.use(cors());
   app.use(express.json({ limit: "1mb" }));
+
+  // Access log: one line per request. Without it, "the agent hung" and "the
+  // agent never called us" look identical from the outside.
+  app.use((req, res, next) => {
+    const started = Date.now();
+    res.on("finish", () => {
+      console.log(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - started}ms`);
+    });
+    next();
+  });
+
+  // Optional payload capture: an agent that hangs after message_start is
+  // indistinguishable from one we answered wrongly, so let the operator keep
+  // the exact body it sent and replay it with curl.
+  if (process.env.DUMP_DIR) {
+    const fs = require("fs");
+    const path = require("path");
+    app.use((req, _res, next) => {
+      if (req.method === "POST" && req.body) {
+        const name = `${Date.now()}-${req.path.replace(/[^a-z0-9]+/gi, "_")}.json`;
+        try {
+          fs.writeFileSync(path.join(process.env.DUMP_DIR, name), JSON.stringify(req.body, null, 2));
+        } catch {
+          /* capture is best-effort; never fail a request over it */
+        }
+      }
+      next();
+    });
+  }
 
   // Optional bearer-key gate. Set API_KEY on Render (or locally) to keep a
   // public deployment from draining the shared duck.ai quota. Accepts both
@@ -64,8 +96,10 @@ function createApp() {
   }, 60_000);
   sweeper.unref?.();
 
-  const client = new DuckClient();
-  let modelsCache = { at: 0, data: null };
+  // Injectable for tests: the Anthropic/OpenAI translation layer can be
+  // verified end to end without spending upstream quota.
+  const client = injectedClient || new DuckClient();
+  let modelsCache = { at: 0, body: null };
 
   const fail = (res, err) => {
     const status = err instanceof DuckError && err.status ? err.status : 502;
@@ -73,7 +107,6 @@ function createApp() {
   };
 
   app.get("/health", (_req, res) => res.json({ ok: true, uptime: process.uptime() }));
-
   // Reachability probe for the upstream host, behind the same API key gate as
   // the rest of /v1. Exists because "the request hangs" is indistinguishable
   // between DNS, blocked egress, and a slow upstream from the outside.
@@ -138,8 +171,8 @@ function createApp() {
 
   app.get("/v1/models", async (_req, res) => {
     try {
-      if (modelsCache.data && Date.now() - modelsCache.at < MODELS_TTL) {
-        return res.json({ object: "list", data: modelsCache.data });
+      if (modelsCache.body && Date.now() - modelsCache.at < MODELS_TTL) {
+        return res.json(modelsCache.body);
       }
       const raw = await client.models();
       const data = raw.map((m) => ({
@@ -150,9 +183,22 @@ function createApp() {
         // Anthropic clients read `type` + `display_name`; harmless for OpenAI.
         type: "model",
         display_name: m.name || m.id,
+        // Anthropic's list schema requires an ISO timestamp per model; a fixed
+        // value is honest here because upstream publishes no release dates.
+        created_at: MODEL_CREATED_AT,
       }));
-      modelsCache = { at: Date.now(), data };
-      res.json({ object: "list", data });
+      // One body serves both shapes: OpenAI reads object/data, Anthropic reads
+      // data/has_more/first_id/last_id. Claude Code's gateway discovery rejects
+      // the response outright when the pagination envelope is missing.
+      const body = {
+        object: "list",
+        data,
+        has_more: false,
+        first_id: data.length ? data[0].id : null,
+        last_id: data.length ? data[data.length - 1].id : null,
+      };
+      modelsCache = { at: Date.now(), body };
+      res.json(body);
     } catch (err) {
       fail(res, err);
     }

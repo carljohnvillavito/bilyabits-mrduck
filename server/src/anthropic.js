@@ -12,6 +12,11 @@ const {
   estimateTokens,
   flattenContent,
   injectToolDirective,
+  promptBudget,
+  MAX_SYSTEM_CHARS,
+  contentChars,
+  trimSystem,
+  fitMessages,
 } = require("./toolBridge");
 
 const KNOWN_MODELS = new Set([
@@ -39,12 +44,24 @@ function anthropicError(res, status, message, type = "api_error") {
   res.status(status).json({ type: "error", error: { type, message } });
 }
 
-function buildSystem(system, tools) {
-  const chunks = [];
-  if (system) chunks.push(flattenContent(system));
-  const prompt = buildToolPrompt(tools, "anthropic");
-  if (prompt) chunks.push(prompt);
-  return chunks.filter(Boolean).join("\n\n");
+/**
+ * Assemble the system text under the upstream character ceiling. The tool
+ * prompt and the conversation are charged first; whatever room is left goes to
+ * the agent's own system prompt, which is trimmed from the end if needed.
+ */
+function buildSystem(system, tools, messages) {
+  const toolPrompt = buildToolPrompt(tools, "anthropic");
+  const conversation = contentChars(messages);
+  const room = Math.min(
+    MAX_SYSTEM_CHARS,
+    Math.max(1200, promptBudget() - conversation - toolPrompt.length),
+  );
+  const text = system ? flattenContent(system) : "";
+  const trimmed = trimSystem(text, room);
+  if (trimmed.length !== text.length) {
+    console.log(`[prompt] system ${text.length} -> ${trimmed.length} chars (budget ${promptBudget()})`);
+  }
+  return { system: trimmed, toolPrompt };
 }
 
 function mountAnthropic(app, client) {
@@ -54,13 +71,20 @@ function mountAnthropic(app, client) {
     const tools = Array.isArray(body.tools) ? body.tools : [];
     const stream = body.stream === true;
 
-    const system = buildSystem(body.system, tools);
     const rawMessages = Array.isArray(body.messages) ? body.messages : [];
     const messages = tools.length ? injectToolDirective(rawMessages, tools) : rawMessages;
-    const duckMessages = toDuckMessages(
+    const { system, toolPrompt } = buildSystem(body.system, tools, messages);
+    let duckMessages = toDuckMessages(
       system ? [{ role: "system", content: system }, ...messages] : messages,
-      "anthropic"
+      "anthropic",
     );
+    // The catalog rides at the end of the last turn, not in the system block:
+    // when the context has to be trimmed, the protocol must survive the cut.
+    if (toolPrompt && duckMessages.length) {
+      const last = duckMessages[duckMessages.length - 1];
+      last.content = `${last.content}\n\n${toolPrompt}`;
+    }
+    duckMessages = fitMessages(duckMessages);
 
     const opts = { webSearch: false, imageGeneration: false, canUseTools: false };
     const id = messageId();

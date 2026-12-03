@@ -18,6 +18,106 @@ const LEGACY_OPEN = "[[TOOL_CALL:";
 const PREFIXES = [SENTINEL_OPEN, LEGACY_OPEN];
 const HOLD = Math.max(...PREFIXES.map((p) => p.length)) - 1;
 
+
+// duck.ai rejects oversized inputs with ERR_INPUT_LIMIT, and it does so only
+// after the whole body is uploaded - so an unbounded tool catalog turns into a
+// long hang instead of a clear error. Agents like Claude Code ship 12 tools
+// with multi-kilobyte descriptions; the compact form keeps the shape the model
+// needs (name, argument names, argument types, enums) and drops the prose.
+const TOOL_CATALOG_MAX_CHARS = Number(process.env.TOOL_CATALOG_MAX_CHARS || 12000);
+
+function firstSentence(text, max = 160) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  const end = flat.search(/[.!?](\s|$)/);
+  const sentence = end === -1 ? flat : flat.slice(0, end + 1);
+  return sentence.length > max ? `${sentence.slice(0, max - 1).trimEnd()}…` : sentence;
+}
+
+function compactSchema(schema) {
+  const src = schema && typeof schema === "object" ? schema : {};
+  const out = { type: src.type || "object" };
+  const props = src.properties && typeof src.properties === "object" ? src.properties : {};
+  const reduced = {};
+  for (const [name, prop] of Object.entries(props)) {
+    if (!prop || typeof prop !== "object") {
+      reduced[name] = prop;
+      continue;
+    }
+    const entry = { type: prop.type || "string" };
+    if (Array.isArray(prop.enum)) entry.enum = prop.enum.slice(0, 12);
+    if (prop.items && typeof prop.items === "object" && prop.items.type) {
+      entry.items = { type: prop.items.type };
+    }
+    reduced[name] = entry;
+  }
+  if (Object.keys(reduced).length) out.properties = reduced;
+  if (Array.isArray(src.required) && src.required.length) out.required = src.required;
+  return out;
+}
+
+
+// Upstream rejects prompts above ~19,000 characters with ERR_INPUT_LIMIT, and
+// the ceiling is not a flat character count: it tracks how token-dense the text
+// is. Measured on the real Claude Code payload, 18,715 chars passes and 19,000
+// fails; on synthetic filler ('a' runs, plain prose) 19,521 chars passes. The
+// dense case is the one that matters, so the budget is set below it and the
+// system text is trimmed to whatever room the conversation leaves. Tools and the
+// sentinel directive are never trimmed - they are the protocol.
+const MAX_PROMPT_CHARS = Number(process.env.DUCK_MAX_PROMPT_CHARS || 18000);
+// Cap the system share so the conversation always keeps room; the system text
+// is charged after the tool catalog and the turns.
+const MAX_SYSTEM_CHARS = Number(process.env.DUCK_MAX_SYSTEM_CHARS || 5000);
+const SYSTEM_TRIM_MARK = "\n\n[...system prompt truncated to fit the upstream context limit...]";
+const CONTEXT_TRIM_MARK = "\n\n[...middle of the context truncated to fit the upstream limit...]\n\n";
+
+function promptBudget() {
+  return MAX_PROMPT_CHARS;
+}
+
+/** Character cost of a message list once flattened to duck's shape. */
+function contentChars(messages) {
+  let total = 0;
+  for (const m of messages || []) total += flattenContent(m && m.content).length;
+  return total;
+}
+
+/**
+ * Trim a system prompt to `room` characters, keeping the head (agent identity
+ * and behavioural rules) and marking the cut so the model is not confused by a
+ * sentence that stops mid-word.
+ */
+function trimSystem(system, room) {
+  const text = String(system || "");
+  if (text.length <= room) return text;
+  const keep = Math.max(0, room - SYSTEM_TRIM_MARK.length);
+  return text.slice(0, keep) + SYSTEM_TRIM_MARK;
+}
+
+/** Last-resort guard: drop the oldest turns so the request fits the ceiling. */
+function fitMessages(messages, budget = MAX_PROMPT_CHARS) {
+  const out = (messages || []).map((m) => ({ ...m }));
+  const size = (m) => String(m && m.content ? m.content : "").length;
+  const total = () => out.reduce((n, m) => n + size(m), 0);
+
+  // Drop the oldest turns first: a coding agent's newest turn is the task.
+  while (out.length > 1 && total() > budget) out.shift();
+
+  if (total() > budget && out.length) {
+    const last = out[out.length - 1];
+    const text = String(last.content || "");
+    const keep = Math.max(800, budget - CONTEXT_TRIM_MARK.length);
+    // Agents front-load environment boilerplate and put the actual request at
+    // the end, so a tail-heavy slice keeps the instruction and the newest
+    // context while dropping the middle.
+    const head = Math.min(1500, Math.floor(keep * 0.15));
+    const tail = Math.max(0, keep - head);
+    last.content = `${text.slice(0, head)}${CONTEXT_TRIM_MARK}${text.slice(-tail)}`;
+    console.log(`[prompt] conversation trimmed ${text.length} -> ${last.content.length} chars`);
+  }
+  return out;
+}
+
 /**
  * Render a tool catalog + protocol rules as a system preamble.
  * @param {Array<{name:string,description?:string,parameters?:object,input_schema?:object}>} tools
@@ -25,13 +125,21 @@ const HOLD = Math.max(...PREFIXES.map((p) => p.length)) - 1;
  */
 function buildToolPrompt(tools, flavor = "openai") {
   if (!Array.isArray(tools) || tools.length === 0) return "";
-  const catalog = tools
+  let catalog = tools
     .filter((t) => t && typeof t.name === "string")
     .map((t) => ({
       name: t.name,
       description: t.description || "",
       parameters: t.parameters || t.input_schema || { type: "object", properties: {} },
     }));
+
+  if (JSON.stringify(catalog).length > TOOL_CATALOG_MAX_CHARS) {
+    catalog = catalog.map((t) => ({
+      name: t.name,
+      description: firstSentence(t.description, 120),
+      parameters: compactSchema(t.parameters),
+    }));
+  }
 
   return [
     "You are the command generator inside an autonomous coding agent.",
@@ -107,16 +215,19 @@ function flattenContent(content) {
   if (content == null) return "";
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === "string") return part;
-        if (!part || typeof part !== "object") return "";
-        if (typeof part.text === "string") return part.text;
-        if (part.type === "image_url" || part.type === "image") return "[image omitted]";
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
+    return content.map(flattenContent).filter(Boolean).join("\n");
+  }
+  if (typeof content === "object") {
+    // Single content blocks reach here too: a bare {type:"text",text} used to
+    // stringify to "[object Object]" and silently drop the tool result.
+    if (typeof content.text === "string") return content.text;
+    if (content.type === "image" || content.type === "image_url") return "[image omitted]";
+    if (content.content != null) return flattenContent(content.content);
+    try {
+      return JSON.stringify(content);
+    } catch {
+      return "";
+    }
   }
   return String(content);
 }
@@ -362,6 +473,12 @@ function estimateTokens(text) {
 }
 
 module.exports = {
+  MAX_PROMPT_CHARS,
+  MAX_SYSTEM_CHARS,
+  promptBudget,
+  contentChars,
+  trimSystem,
+  fitMessages,
   SENTINEL_OPEN,
   SENTINEL_CLOSE,
   buildToolPrompt,

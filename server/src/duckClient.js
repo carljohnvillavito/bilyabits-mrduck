@@ -32,6 +32,20 @@ const b64 = (buf) => Buffer.from(buf).toString("base64");
 const sha256b64 = (s) => b64(crypto.createHash("sha256").update(s).digest());
 const b64json = (o) => b64(Buffer.from(JSON.stringify(o)));
 
+// Upstream reports input problems as an SSE `action:"error"` frame rather than
+// an HTTP status, so they must be classified here or they look retryable.
+const DEBUG = process.env.DUCK_DEBUG === "1";
+const debug = (...args) => {
+  if (DEBUG) console.log("[duck]", ...args);
+};
+
+const INPUT_ERRORS = new Set([
+  "ERR_INPUT_LIMIT",
+  "ERR_BAD_REQUEST",
+  "ERR_UNSUPPORTED_MODEL",
+  "ERR_CONVERSATION_LIMIT",
+]);
+
 class DuckError extends Error {
   constructor(message, status = null, permanent = false) {
     super(message);
@@ -371,6 +385,20 @@ class DuckClient {
     // them truthy returns 400. Tools travel in headers (_chatHeaders); memory
     // works by resending history, not a server-side conversation id.
     const body = JSON.stringify(payload);
+    // The upstream ceiling is measured on the flattened prompt text, so log the
+    // text total next to the serialized body size: a mismatch between the two is
+    // how an "under budget" request still gets ERR_INPUT_LIMIT.
+    if (DEBUG) {
+      const text = (messages || []).reduce((n, m) => n + String((m && m.content) || "").length, 0);
+      console.log(`[duck] body=${body.length}B msgs=${(messages || []).length} text=${text}c`);
+      const dir = process.env.DUCK_PROMPT_DIR;
+      if (dir) {
+        const fs = require("fs");
+        const path = require("path");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `prompt-${Date.now()}.json`), JSON.stringify(messages));
+      }
+    }
 
     let last = "";
     let status = null;
@@ -395,7 +423,19 @@ class DuckClient {
           return;
         }
         status = res.statusCode;
-        last = (await this._text(res)).slice(0, 200);
+        const bodyText = await this._text(res);
+        last = bodyText.slice(0, 200);
+        // Upstream sends 429 for both throttling and hard limits, so the JSON
+        // `type` decides whether another attempt can possibly succeed.
+        let bodyType = null;
+        try {
+          bodyType = JSON.parse(bodyText).type;
+        } catch {
+          /* not JSON: treat as a transport-level status */
+        }
+        if (bodyType && INPUT_ERRORS.has(bodyType)) {
+          throw new DuckError(`${bodyType}: ${last}`, status, true);
+        }
         // 404/403 = model gated for this session; retrying won't help.
         if (!this._retryable(status)) throw new DuckError(`chat ${status}: ${last}`, status);
         // 418 = challenge expired; refresh the proof before the next attempt.
@@ -407,6 +447,7 @@ class DuckClient {
         last = String((e && e.message) || e).slice(0, 200);
         forceRefresh = status === 418;
       }
+      debug(`attempt ${attempt + 1} status=${status} ${last}`);
       // duck.ai throttles by IP with a cooldown. 429 needs a long wait so the
       // window clears; other retryables back off shorter. Jitter avoids sync.
       const base = status === 429 ? 15000 : 3000;
@@ -437,7 +478,15 @@ class DuckClient {
         } catch {
           continue;
         }
-        if (ev.action === "error") throw new DuckError(ev.status || ev.type || "duck error");
+        if (ev.action === "error") {
+          const type = ev.type || "ERR_UPSTREAM";
+          const status = typeof ev.status === "number" ? ev.status : null;
+          // Input/format errors are deterministic: the same payload fails the
+          // same way, so retrying only burns quota and wall-clock time.
+          const permanent =
+            INPUT_ERRORS.has(type) || status === 400 || status === 404 || status === 413;
+          throw new DuckError(`${type}${ev.message ? `: ${ev.message}` : ""}`, status, permanent);
+        }
         // Generated image arrives as a ui-component with inline b64Image.
         if (ev.data && typeof ev.data.b64Image === "string" && ev.data.b64Image) {
           if (typeof onImage === "function") {

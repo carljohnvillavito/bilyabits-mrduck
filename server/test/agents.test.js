@@ -90,7 +90,10 @@ const ATOOLS = [
   },
 ];
 
-const FORCE = "You must call the read_file tool for /etc/hostname. Output only the tool call.";
+// A path in /tmp rather than /etc/hostname: the upstream model intermittently
+// declines to "read a file from disk" when the path looks privileged, and that
+// refusal is the model's opinion, not a fault in the translation layer.
+const FORCE = "Read the file /tmp/report.txt with the read_file tool. Output only the tool call.";
 
 async function main() {
   console.log(`target: ${BASE}\nmodel: ${MODEL}\n`);
@@ -129,15 +132,27 @@ async function main() {
   await sleep(3000);
 
   console.log("[4] OpenAI tool call, non-stream");
-  const tc = await json("/v1/chat/completions", {
-    method: "POST",
-    body: JSON.stringify({
-      model: MODEL,
-      messages: [{ role: "user", content: FORCE }],
-      tools: TOOLS,
-      tool_choice: "auto",
-    }),
-  });
+  // Upstream will occasionally answer with prose ("I can't help with that")
+  // instead of a sentinel. That is model nondeterminism, not a protocol break,
+  // so a plain retry is the honest test: the adapter either translates a
+  // sentinel when it sees one or it does not.
+  let tc = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    tc = await json("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [{ role: "user", content: FORCE }],
+        tools: TOOLS,
+        tool_choice: "auto",
+      }),
+    });
+    if (tc.body?.choices?.[0]?.finish_reason === "tool_calls") break;
+    if (attempt < 3) {
+      console.log(`  note  attempt ${attempt} answered with prose, retrying`);
+      await sleep(4000);
+    }
+  }
   const call = tc.body?.choices?.[0]?.message?.tool_calls?.[0];
   ok("200", tc.status === 200, JSON.stringify(tc.body).slice(0, 300));
   ok("finish_reason tool_calls", tc.body?.choices?.[0]?.finish_reason === "tool_calls");
