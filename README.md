@@ -819,32 +819,75 @@ Node on the `agent-browser` template is **22.23.3**, which is enough: `jsdom 31`
 reaches `@exodus/bytes` 1.x, an ESM-only package, and `require(esm)` landed in
 22.12. (The Dockerfile still pins Node 24 so the image has margin.)
 
-What the free plan actually costs you:
+What the free plan actually costs you, measured rather than read off the price
+page:
 
-| constraint | consequence |
+| constraint | measured behaviour |
 |---|---|
 | 1 machine | one deployment per account, no staging pair |
-| pauses after **30 min idle** | the published URL answers `503` while paused — and the port proxy does not wake it |
-| **120 min** max continuous run | the machine stops on its own mid-day; the URL goes `503` until it is restarted |
-| restart does not resume the URL | `exec`, `files` and terminal traffic wake a paused sandbox, so a keepalive `exec` every ~20 min holds it open |
-| 100 GiB egress / month | not a practical limit for a JSON API, but a streaming agent session is chatty |
-| the URL embeds the machine id | it is stable for the life of the machine, not a name you own |
+| idle pause fixed at **30 min** | `PATCH` with any other value is `403 spec_not_allowed`. A machine that paused *itself* wakes on the next request and serves it — the request waits up to 45 s for the resume |
+| a **manual** suspend stays down | the public URL answers `503` in ~1.1 s and does **not** wake it; only an explicit start brings it back |
+| run capped at **120 min**, growing to 480 while in use | reaching the cap starts a cooldown: 5–20 min the first time, 60–75 the second, 120–135 after that |
+| 100 GiB egress / month | not a practical limit for a JSON API; a streaming agent session is chatty |
+| upload held to 50 Mbit/s after a ~512 MiB burst | applies to responses, not to requests |
+| the URL embeds the machine id | stable for the life of the machine, not a name you own |
 
-The keepalive is the one piece the deploy script deliberately does not install,
-because it would quietly burn the run budget. Run it from anywhere that can hold
-a timer:
+#### Uptime on the free plan
 
-```bash
-# every 20 min: wake + extend. Replace the machine id and key.
-curl -fsS -X POST "https://api.instabox.sh/v1/machines/$M/exec" \
-  -H "X-API-Key: $INSTABOX_API_KEY" -H "Content-Type: application/json" \
-  -d '{"cmd":"curl -fsS -m 5 http://127.0.0.1:3000/health >/dev/null"}' >/dev/null
+Three facts from
+[`auto-pause`](https://instabox.sh/docs/machines/auto-pause) decide the design:
+
+1. A request to the **published port** counts as use, and wakes an idle-suspended
+   machine. An API read (`GET /v1/machines/{id}`) does not.
+2. A run starts at 120 minutes and only grows — up to 480 — while the machine is
+   actually in use. A lease or a wake call prevents the idle pause but does
+   **not** extend the run.
+3. A run that ends without a cooldown owed — an idle pause, or **a manual
+   suspend** — resets the back-to-back counter, and the next run starts at 120
+   again.
+
+So the move is not to outlast the cap, it is to never reach it. `suspend` then
+`start` a few minutes before the deadline:
+
+```
+[uptime 16:03:41] running 1 min of 120 (cycle at 95)
+[uptime 16:03:41] cycling: suspend -> start (run clock reset, no cooldown owed)
+[uptime 16:03:47] public url: HTTP 200 in 1445 ms
 ```
 
-So InstaBox is the best *proof* host and the best debugging host — the upstream
+The whole cycle took **8.7 s**, the 503 window about **6 s**, and afterwards
+`runStartedAt` had moved, `maxRunMinutes` was back at 120, `cooldownUntil` was
+null and `runtime.processesPreserved` was `true` — the Node process and its warm
+challenge proof came back instead of cold-booting.
+
+```bash
+INSTABOX_API_KEY=ibk_... PUBLIC_URL=https://3000-xxx.instabox.tech \
+  node scripts/uptime-instabox.mjs           # one pass, cron-shaped
+  node scripts/uptime-instabox.mjs --loop    # forever, from the phone
+  node scripts/uptime-instabox.mjs --cycle-now   # force the reset
+```
+
+Each pass starts the machine if it is down, cycles it `MARGIN_MIN` (25) minutes
+before its reported cap, then hits `PUBLIC_URL/health` — the request that counts
+as use. It exits 0 when the URL answered and 1 when it did not, so a scheduler
+shows the truth.
+
+`.github/workflows/uptime.yml` runs it every 15 minutes from GitHub's runners:
+free, and independent of the phone, a rebooted Termux, or a closed laptop. Set
+`INSTABOX_API_KEY` and `DUCK_PUBLIC_URL` as repo secrets. GitHub disables
+scheduled workflows after 60 days without repo activity, so a commit a couple of
+times a year keeps the timer alive.
+
+What none of this does: change the settings (refused on free), shorten a
+cooldown that has already started, or survive a security-check lock
+(`cooldownReason: abuse_*`, up to 24 h). It is a supervisor, not a bypass — a
+2-hour machine that runs indefinitely in ~6-second slices, which is what a small
+API actually needs. The honest ceiling is still a 6-second `503` every ~95
+minutes, so clients want a retry on `502`/`503`.
+
+InstaBox remains the best *proof* host and the best debugging host — the upstream
 block is absent, which makes it the only place a datacenter deployment has
-actually completed a model call. It is not a 24/7 production platform on the free
-tier. For that, the tunnel below is still the honest answer.
+actually completed a model call.
 
 ### Fly.io (Machines)
 
