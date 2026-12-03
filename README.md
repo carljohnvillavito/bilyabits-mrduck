@@ -48,6 +48,7 @@ use it as a provider without patching their SDKs.
 | Anthropic adapter | stable — 36/36 live assertions |
 | Vendor-SDK round trip | verified with `openai` and `@anthropic-ai/sdk` |
 | Render deployment | blueprint + CLI script ready; **not deployed from this repo** |
+| InstaBox deployment | **live, upstream reachable** — chat, tools, streaming, both adapters verified |
 | Docker image | Dockerfile provided; not built in CI |
 
 "Stable" here means *verified against the live upstream at the time of writing*.
@@ -750,9 +751,15 @@ The upstream CDN silently drops TCP SYNs from datacenter ranges. Measured with
 | origin | DNS | HTTPS GET to `duck.ai` |
 |---|---|---|
 | residential/mobile IP | ok | `200` in ~450 ms |
+| InstaBox machine (Firecracker, 4 vCPU) | ok | **`200` in 37 ms** |
 | Render, Oregon (GCP) | ok | `socket timeout` at 8 s |
 | Render, Singapore (GCP) | ok | `socket timeout` at 8 s |
 | Render, Oregon → `api.github.com` | ok | `200` in 238 ms |
+
+InstaBox is the one datacenter host measured so far that the upstream CDN
+answers. Its machines are Firecracker microVMs on hosts whose address space the
+block does not cover — which is luck of the draw, not a guarantee, so
+`/diag/upstream` on the deployed URL is still the first thing to check.
 
 DNS resolves and general egress works, so this is a source-IP block, not a code
 or network-stack fault. A blocked deployment still answers `/health` and rejects
@@ -770,12 +777,74 @@ Three ways to land on a working path:
    challenge, because the proof is bound to the TCP connection that minted it.
    Verified against local stand-ins for each transport: 10 models listed and a
    chat round trip completed over 9 HTTP CONNECT tunnels and 12 SOCKS5 tunnels.
-3. **A host that isn't blocked.** Unproven for any provider — test it in five
-   minutes with `/diag/upstream?host=duck.ai` before committing to the platform.
+3. **A host that isn't blocked.** Proved for one provider: InstaBox machines
+   answer `200` in 37 ms (see below). Every other host tried — Render, Fly,
+   Hugging Face Spaces, HF Jobs — sits behind the block. Test any candidate in
+   five minutes with `/diag/upstream?host=duck.ai` before committing to it.
 
 Cloudflare Workers cannot run this service: the challenge solver needs a DOM
 (jsdom), the free plan allows 10 ms CPU and 128 MB, and the proof requires a
 connection the runtime does not let you pin.
+
+### InstaBox (measured: upstream reachable)
+
+The only host tested so far where the upstream CDN answers from a datacenter
+address. A free InstaBox machine is 4 vCPU / 8 GiB / 20 GiB disk with 100 GiB of
+egress a month, and it will publish a port as a real HTTPS URL.
+
+```bash
+INSTABOX_API_KEY=ibk_xxx ./scripts/deploy-instabox.mjs
+# optional: API_KEY=sk-mine PORT=3000 IB_TEMPLATE=agent-browser
+```
+
+The script is Node, not the `instabox` CLI, because that CLI ships no
+`android/arm64` build and this repo is developed on a phone. It reuses the first
+machine it finds (starting it if it is paused), tars `server/` and sends it over
+the exec `stdin` channel — which is capped at 1 MiB, so only the server tree
+goes, as base64 — runs `npm ci --omit=dev`, `nohup`s the process, publishes the
+port, then polls `/health` on the public URL until it answers.
+
+Verified on `https://3000-agrdy37armfrasgfue2lvjd64y.instabox.tech`:
+
+| check | result |
+|---|---|
+| `GET /diag/upstream` | `{"get":{"status":200,"ms":37}}` |
+| `GET /health` | `200` |
+| `GET /v1/models` without a key | `401` |
+| `POST /v1/chat/completions` | real upstream reply |
+| tool call (`Bash`) | `finish_reason: "tool_calls"` with parsed arguments |
+| `POST /v1/messages` | Anthropic envelope, `stop_reason: "end_turn"` |
+
+Node on the `agent-browser` template is **22.23.3**, which is enough: `jsdom 31`
+reaches `@exodus/bytes` 1.x, an ESM-only package, and `require(esm)` landed in
+22.12. (The Dockerfile still pins Node 24 so the image has margin.)
+
+What the free plan actually costs you:
+
+| constraint | consequence |
+|---|---|
+| 1 machine | one deployment per account, no staging pair |
+| pauses after **30 min idle** | the published URL answers `503` while paused — and the port proxy does not wake it |
+| **120 min** max continuous run | the machine stops on its own mid-day; the URL goes `503` until it is restarted |
+| restart does not resume the URL | `exec`, `files` and terminal traffic wake a paused sandbox, so a keepalive `exec` every ~20 min holds it open |
+| 100 GiB egress / month | not a practical limit for a JSON API, but a streaming agent session is chatty |
+| the URL embeds the machine id | it is stable for the life of the machine, not a name you own |
+
+The keepalive is the one piece the deploy script deliberately does not install,
+because it would quietly burn the run budget. Run it from anywhere that can hold
+a timer:
+
+```bash
+# every 20 min: wake + extend. Replace the machine id and key.
+curl -fsS -X POST "https://api.instabox.sh/v1/machines/$M/exec" \
+  -H "X-API-Key: $INSTABOX_API_KEY" -H "Content-Type: application/json" \
+  -d '{"cmd":"curl -fsS -m 5 http://127.0.0.1:3000/health >/dev/null"}' >/dev/null
+```
+
+So InstaBox is the best *proof* host and the best debugging host — the upstream
+block is absent, which makes it the only place a datacenter deployment has
+actually completed a model call. It is not a 24/7 production platform on the free
+tier. For that, the tunnel below is still the honest answer.
 
 ### Fly.io (Machines)
 
