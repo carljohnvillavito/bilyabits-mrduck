@@ -834,85 +834,96 @@ page:
 
 #### Uptime on the free plan
 
-Three facts from
-[`auto-pause`](https://instabox.sh/docs/machines/auto-pause) decide the design:
+The deploy script started the server with `nohup`, so nothing brought it back
+after a reboot, a crash, or a platform power-cycle. That — not the idle pause —
+was the real fragility, and it is fixed on the machine itself:
 
-1. A request to the **published port** counts as use, and wakes an idle-suspended
-   machine. An API read (`GET /v1/machines/{id}`) does not.
-2. A run starts at 120 minutes and only grows — up to 480 — while the machine is
-   actually in use. A lease or a wake call prevents the idle pause but does
-   **not** extend the run.
-3. A run that ends without a cooldown owed — an idle pause, or **a manual
-   suspend** — resets the back-to-back counter, and the next run starts at 120
-   again.
+```bash
+# on the box, as root
+sudo APP_DIR=/data/home/app ./install-systemd.sh
+```
 
-So the move is not to outlast the cap, it is to never reach it. `suspend` then
-`start` a few minutes before the deadline:
+`scripts/install-systemd.sh` installs `duck-api.service` (`Restart=always`,
+enabled at boot, environment in `/etc/duck-api.env` at mode 600) and
+`duck-watchdog.timer`, a loopback health check plus a run-age line every ten
+minutes. Measured on a hard stop and start, started from outside and then left
+completely alone:
 
 ```
-[uptime 16:03:41] running 1 min of 120 (cycle at 95)
+stop=202    stopped after ~3s
+start=202   23:05:56
+           API back after 11s (attempt 2)
+state running  runStartedAt 2026-12-03T23:06:03Z  maxRun 120  cooldown None
+```
+
+Eleven seconds, nothing running on the phone, nothing running on any other host.
+Both units are enabled, so the same is true of a reboot and of a power-cycle.
+
+**The run cap does not need a supervisor.** From
+[`auto-pause`](https://instabox.sh/docs/machines/auto-pause): a run starts at 120
+minutes and grows by 120 (or by 30) whenever five (or one) of the previous thirty
+minutes were in use, up to 480. Hitting the cap costs a cooldown — 5 minutes plus
+0–15 at random, during which *every* wake is refused with `409 machine_cooldown`
+and nothing shortens it. An **idle** pause costs nothing, on any plan, and the
+next request to the published port resumes it with memory and processes kept.
+
+So the default is to do nothing:
+
+| state | what happens | cost |
+|---|---|---|
+| idle 30 min | pauses itself, run ends | none |
+| first request after that | resumes, fresh 120-minute run | 2 s measured, up to 45 s per docs |
+| idle time is not 30 min | `PATCH` → `403 spec_not_allowed` on free | — |
+| run reaches its cap | cooldown 5–20 min, all wakes refused | an outage |
+
+The cap is only reachable by eight hours of near-continuous use, because any
+30-minute gap pauses first. That is the whole design: let the platform's own idle
+pause end the run, and stop trying to keep the machine warm.
+
+**A keepalive is what breaks this, not what fixes it.** Ten-minute pings count as
+use, so the run never ends and keeps growing. Measured before the fix, with a
+10-minute pinger running for six and a half hours:
+
+```
+runStartedAt 2026-12-03T16:04:09Z   maxRunMinutes 480   age 405.6 min
+```
+
+It climbed 120 → 480 and sat one step from a cooldown, because the pinger was
+holding it awake. A pure HTTP pinger is therefore worse than nothing.
+
+If the machine does need to stay warm — say, a client that cannot tolerate a
+two-second resume — the supervisor must **cycle** it rather than ping it:
+`suspend` then `start` resets the run and owes no cooldown, because the run ends
+in a pause rather than at the cap.
+
+```
 [uptime 16:03:41] cycling: suspend -> start (run clock reset, no cooldown owed)
 [uptime 16:03:47] public url: HTTP 200 in 1445 ms
 ```
 
-The whole cycle took **8.7 s**, the 503 window about **6 s**, and afterwards
-`runStartedAt` had moved, `maxRunMinutes` was back at 120, `cooldownUntil` was
-null and `runtime.processesPreserved` was `true` — the Node process and its warm
-challenge proof came back instead of cold-booting.
+8.7 s for the whole cycle, ~6 s of `503`, `runtime.processesPreserved: true`
+afterwards, so it is a resume and not a cold boot. That is
+`scripts/uptime-instabox.mjs`:
 
 ```bash
 INSTABOX_API_KEY=ibk_... PUBLIC_URL=https://3000-xxx.instabox.tech \
-  node scripts/uptime-instabox.mjs           # one pass, cron-shaped
-  node scripts/uptime-instabox.mjs --loop    # forever, from the phone
-  node scripts/uptime-instabox.mjs --cycle-now   # force the reset
+  node scripts/uptime-instabox.mjs                # one pass, cron-shaped
+  node scripts/uptime-instabox.mjs --loop         # in a loop, from anywhere
+  node scripts/uptime-instabox.mjs --cycle-now    # force the reset
 ```
 
-Each pass starts the machine if it is down, cycles it `MARGIN_MIN` (25) minutes
-before its reported cap, then hits `PUBLIC_URL/health` — the request that counts
-as use. It exits 0 when the URL answered and 1 when it did not, so a scheduler
-shows the truth.
+It needs a runner with a timer, and there the options thin out: a GitHub Actions
+`schedule` was measured dead — the workflow reports `active` and produces zero
+scheduled runs while a manual `workflow_dispatch` goes green in twenty seconds,
+and `carljohnvillavito` cannot dispatch at all (`Actions has been disabled for
+this user`). `scripts/uptime-tmux.sh` runs it under tmux on the phone instead,
+which is a warm-mode convenience, not a dependency: with the machine on systemd
+it is no longer load-bearing.
 
-`.github/workflows/uptime.yml` runs it every 15 minutes from GitHub's runners:
-free, and independent of the phone, a rebooted Termux, or a closed laptop. Set
-`INSTABOX_API_KEY` and `DUCK_PUBLIC_URL` as repo secrets, then
-`gh workflow run uptime.yml`.
-
-Two things learned the hard way:
-
-- **Actions is not available on every account.** `carljohnvillavito` has it
-  disabled at the account level — the repo permission reads
-  `{"enabled":true}`, but a dispatch still fails with
-  `Actions has been disabled for this user`. The mirror at
-  `emeraldgod3v3/bilyabits-mrduck` accepts a dispatch and the job goes green:
-  `running 8 min of 120` → `public url: HTTP 200 in 405 ms`.
-- **The schedule does not fire.** That same repo then produced **zero**
-  `schedule` runs in six and a half hours — the workflow is `active`, the run
-  list holds only the manual `workflow_dispatch`, and the machine drifted to
-  406 of 480 minutes unattended. Manual dispatch works, cron does not, so the
-  GitHub timer is a convenience and not the supervisor.
-
-**The phone is the supervisor.** `scripts/uptime-tmux.sh` starts the same
-script in a tmux session (Termux has no systemd); `stop` and `logs` work as
-expected, and it reads `~/.config/duck-web-api/uptime.env` through `set -a` so
-the key never appears on a command line that `ps` can read. For persistence
-across a reboot, copy `scripts/boot-uptime.sh` to `~/.termux/boot/99-uptime` —
-it waits for DNS, then starts the session. That hook only runs if the
-**Termux:Boot** app is installed from F-Droid.
-
-If the phone is off long enough to miss every pass, the run reaches its cap and
-the machine takes the first cooldown (5–20 minutes), then any request wakes it
-again. The next such miss costs 60–75 minutes, so the loop is the thing that
-matters, not the fallback.
-
-GitHub disables scheduled workflows after 60 days without repo activity, so a
-commit a couple of times a year keeps the timer alive.
-
-What none of this does: change the settings (refused on free), shorten a
-cooldown that has already started, or survive a security-check lock
-(`cooldownReason: abuse_*`, up to 24 h). It is a supervisor, not a bypass — a
-2-hour machine that runs indefinitely in ~6-second slices, which is what a small
-API actually needs. The honest ceiling is still a 6-second `503` every ~95
-minutes, so clients want a retry on `502`/`503`.
+Nothing here changes the free-plan settings (both are refused), shortens a
+cooldown already running, or survives a security lock (`cooldownReason:
+abuse_*`). What it does is make the machine self-sufficient: it comes back from a
+reboot on its own, and between jobs it sleeps for free.
 
 InstaBox remains the best *proof* host and the best debugging host — the upstream
 block is absent, which makes it the only place a datacenter deployment has

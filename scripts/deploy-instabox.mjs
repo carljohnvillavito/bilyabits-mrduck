@@ -14,9 +14,11 @@
 //
 // Free plan caveats, all of them load-bearing:
 //   - one machine, 4 vCPU / 8 GiB, 20 GiB disk, 100 GiB egress a month
-//   - the machine pauses after 30 min idle and runs at most 120 min at a time,
-//     so the public URL answers 503 while it is paused. `exec`/`files` resume a
-//     sandbox paused for idleness; the port proxy does not.
+//   - the machine pauses after 30 min idle and runs at most 120 min at a time.
+//     A request to the published port resumes an idle pause (it waits up to 45 s
+//     for it); a *manual* suspend stays down until an explicit start. An idle
+//     pause also ends the run at no cost, so the service expecting to sleep
+//     between jobs is the design, not a compromise.
 //   - the URL dies with the machine. It is not a domain you own.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -138,16 +140,19 @@ async function main() {
     timeoutSeconds: 600,
   });
 
-  console.log("==> starting the server");
-  // The server must outlive the exec call, which is why it is nohup'd with its
-  // output in a file: exec closes the pipe when the launching command exits.
+  console.log("==> installing the systemd units");
+  // nohup was the old failure mode: nothing brought the server back after a
+  // reboot or a platform power-cycle. The unit does, and it carries the CA paths
+  // the template's outbound proxy needs, which the nohup line never set.
+  const installer = readFileSync(new URL("./install-systemd.sh", import.meta.url), "utf8");
+  await exec(id, `base64 -d > /tmp/install-systemd.sh && chmod +x /tmp/install-systemd.sh && echo staged`, {
+    stdin: Buffer.from(installer, "utf8").toString("base64"),
+  });
   await exec(
     id,
-    `cd ${REMOTE_DIR} && pkill -f 'node src/index.js' 2>/dev/null; sleep 1; ` +
-      `API_KEY=${APP_KEY} PORT=${PORT} NODE_ENV=production TRUST_PROXY=1 ` +
-      `nohup node src/index.js > ${REMOTE_DIR}/server.log 2>&1 & ` +
-      `sleep 3; tail -2 ${REMOTE_DIR}/server.log; ` +
-      `curl -fsS -m 5 http://127.0.0.1:${PORT}/health`,
+    `sudo env API_KEY=${APP_KEY} PORT=${PORT} APP_DIR=${REMOTE_DIR.replace("~", "/data/home")} ` +
+      `INSTABOX_KEY=${KEY} MACHINE_ID=${id} bash /tmp/install-systemd.sh 2>&1`,
+    { timeoutSeconds: 240 },
   );
 
   console.log("==> publishing the port");
