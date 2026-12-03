@@ -883,14 +883,26 @@ Two things learned the hard way:
   disabled at the account level — the repo permission reads
   `{"enabled":true}`, but a dispatch still fails with
   `Actions has been disabled for this user`. The mirror at
-  `emeraldgod3v3/bilyabits-mrduck` runs it fine, so that is the repo the
-  scheduler lives on; both remotes get the same commits.
-- **The phone is the fallback.** `scripts/uptime-tmux.sh` starts the same
-  supervisor in a tmux session (Termux has no systemd), `stop` and `logs`
-  work as expected, and it reads its credentials from
-  `~/.config/duck-web-api/uptime.env` with `set -a` so the key never lands on
-  a command line `ps` can see. Add the script to `~/.termux/boot/` to bring it
-  back after a reboot.
+  `emeraldgod3v3/bilyabits-mrduck` accepts a dispatch and the job goes green:
+  `running 8 min of 120` → `public url: HTTP 200 in 405 ms`.
+- **The schedule does not fire.** That same repo then produced **zero**
+  `schedule` runs in six and a half hours — the workflow is `active`, the run
+  list holds only the manual `workflow_dispatch`, and the machine drifted to
+  406 of 480 minutes unattended. Manual dispatch works, cron does not, so the
+  GitHub timer is a convenience and not the supervisor.
+
+**The phone is the supervisor.** `scripts/uptime-tmux.sh` starts the same
+script in a tmux session (Termux has no systemd); `stop` and `logs` work as
+expected, and it reads `~/.config/duck-web-api/uptime.env` through `set -a` so
+the key never appears on a command line that `ps` can read. For persistence
+across a reboot, copy `scripts/boot-uptime.sh` to `~/.termux/boot/99-uptime` —
+it waits for DNS, then starts the session. That hook only runs if the
+**Termux:Boot** app is installed from F-Droid.
+
+If the phone is off long enough to miss every pass, the run reaches its cap and
+the machine takes the first cooldown (5–20 minutes), then any request wakes it
+again. The next such miss costs 60–75 minutes, so the loop is the thing that
+matters, not the fallback.
 
 GitHub disables scheduled workflows after 60 days without repo activity, so a
 commit a couple of times a year keeps the timer alive.
