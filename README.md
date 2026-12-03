@@ -874,9 +874,26 @@ shows the truth.
 
 `.github/workflows/uptime.yml` runs it every 15 minutes from GitHub's runners:
 free, and independent of the phone, a rebooted Termux, or a closed laptop. Set
-`INSTABOX_API_KEY` and `DUCK_PUBLIC_URL` as repo secrets. GitHub disables
-scheduled workflows after 60 days without repo activity, so a commit a couple of
-times a year keeps the timer alive.
+`INSTABOX_API_KEY` and `DUCK_PUBLIC_URL` as repo secrets, then
+`gh workflow run uptime.yml`.
+
+Two things learned the hard way:
+
+- **Actions is not available on every account.** `carljohnvillavito` has it
+  disabled at the account level — the repo permission reads
+  `{"enabled":true}`, but a dispatch still fails with
+  `Actions has been disabled for this user`. The mirror at
+  `emeraldgod3v3/bilyabits-mrduck` runs it fine, so that is the repo the
+  scheduler lives on; both remotes get the same commits.
+- **The phone is the fallback.** `scripts/uptime-tmux.sh` starts the same
+  supervisor in a tmux session (Termux has no systemd), `stop` and `logs`
+  work as expected, and it reads its credentials from
+  `~/.config/duck-web-api/uptime.env` with `set -a` so the key never lands on
+  a command line `ps` can see. Add the script to `~/.termux/boot/` to bring it
+  back after a reboot.
+
+GitHub disables scheduled workflows after 60 days without repo activity, so a
+commit a couple of times a year keeps the timer alive.
 
 What none of this does: change the settings (refused on free), shorten a
 cooldown that has already started, or survive a security-check lock
