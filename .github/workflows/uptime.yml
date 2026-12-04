@@ -1,0 +1,33 @@
+name: uptime
+
+# Dispatch only, on purpose. A `schedule:` trigger was measured dead here: the
+# workflow reported `active` and produced zero scheduled runs in six and a half
+# hours, while `workflow_dispatch` went green in twenty seconds. So the timer lives
+# on the machine instead — duck-watchdog.timer dispatches this workflow when its run
+# is MARGIN_MIN from the free plan's cap, and the runner does the suspend -> start
+# that the machine cannot do for itself (no restart endpoint, and a manual suspend
+# is not undone by wake).
+#
+# The machine authenticates the dispatch with a token in /etc/duck-api.env, so this
+# workflow is the off-box half of a cycle that starts on the box. No phone, no
+# external scheduler account.
+on:
+  workflow_dispatch:
+
+jobs:
+  cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: suspend -> start, verify, report
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          PUBLIC_URL: ${{ secrets.DUCK_PUBLIC_URL }}
+          IB_MACHINE: ${{ secrets.INSTABOX_MACHINE }}
+        run: node scripts/uptime-instabox.mjs --cycle-now
