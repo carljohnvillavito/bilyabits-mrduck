@@ -35,6 +35,11 @@ API_KEY=${API_KEY:-}
 INSTABOX_KEY=${INSTABOX_KEY:-}
 MACHINE_ID=${MACHINE_ID:-}
 REMOTE_CYCLER=${REMOTE_CYCLER:-}
+GH_REPO=${GH_REPO:-}
+GH_TOKEN=${GH_TOKEN:-}
+GH_WORKFLOW=${GH_WORKFLOW:-uptime.yml}
+GH_REF=${GH_REF:-main}
+CYCLE_MARGIN_MIN=${CYCLE_MARGIN_MIN:-}
 PORT=${PORT:-3000}
 ENV_FILE=/etc/duck-api.env
 WATCH_JS=/data/home/watchdog.mjs
@@ -61,6 +66,11 @@ umask 077
   [ -n "$INSTABOX_KEY" ] && echo "INSTABOX_API_KEY=$INSTABOX_KEY" || true
   [ -n "$MACHINE_ID" ] && echo "IB_MACHINE=$MACHINE_ID" || true
   [ -n "$REMOTE_CYCLER" ] && echo "REMOTE_CYCLER=$REMOTE_CYCLER" || true
+  [ -n "$GH_REPO" ] && echo "GH_REPO=$GH_REPO" || true
+  [ -n "$GH_TOKEN" ] && echo "GH_TOKEN=$GH_TOKEN" || true
+  [ -n "$GH_WORKFLOW" ] && echo "GH_WORKFLOW=$GH_WORKFLOW" || true
+  [ -n "$GH_REF" ] && echo "GH_REF=$GH_REF" || true
+  [ -n "$CYCLE_MARGIN_MIN" ] && echo "CYCLE_MARGIN_MIN=$CYCLE_MARGIN_MIN" || true
 } > "$ENV_FILE"
 umask 022
 chown root:root "$ENV_FILE"
@@ -94,15 +104,21 @@ EOF
 cat > "$WATCH_JS" <<'JSEOF'
 // Runs on the machine from duck-watchdog.timer, every 10 minutes.
 //
-// Two jobs, both local: restart the unit if the API stopped answering on
-// loopback, and record the run age so the free plan's invisible cap shows up in a
-// log instead of as a mystery outage.
+// Three jobs: restart the unit if the API stopped answering on loopback, record
+// the run age, and — when the run is MARGIN_MIN from the free plan's cap — ask a
+// host that is not this machine to reset it.
 //
-// It does not try to reset the run. Nothing on the machine can: there is no
-// restart endpoint, /start on a running machine leaves runStartedAt alone, and a
-// manual suspend is not undone by wake. The reset that does work is the one the
-// platform does for free — a 30-minute idle pause, which ends the run with no
-// cooldown, after which the next request to the published port resumes it.
+// The reset has to come from outside. There is no /v1/machines/{id}/restart (404),
+// /start on a running machine leaves runStartedAt alone, and a manual suspend is
+// not undone by wake, so nothing on this machine can start a fresh run for itself.
+// Two off-box paths are supported, in order of preference:
+//
+//   GH_REPO + GH_TOKEN   dispatch the uptime workflow; the GitHub runner does
+//                        suspend -> start. Verified end to end: 7.3 s, and the
+//                        public URL answered 200 in 649 ms afterwards.
+//   REMOTE_CYCLER        POST /uptime/cycle to another instance of this service.
+//
+// With neither set it only logs, and the run takes a cooldown.
 //
 // The loopback check below is deliberately loopback: a request to the *public*
 // port counts as use and would keep the machine awake, which is the opposite of
@@ -114,12 +130,14 @@ const LOG = "/data/home/app/watchdog.log";
 const KEY = process.env.INSTABOX_API_KEY;
 const MACHINE = process.env.IB_MACHINE;
 const PORT = process.env.PORT || "3000";
-// A host that is not this machine, running this same service, so it can do
-// suspend -> start on this machine's behalf. Render's free web service is the one
-// in use; anything reachable works.
 const CYCLER = process.env.REMOTE_CYCLER || "";
-const MARGIN_MIN = 25;
-const MIN_CYCLE_AFTER_MIN = 30;
+const GH_REPO = process.env.GH_REPO || "";
+const GH_TOKEN = process.env.GH_TOKEN || "";
+const GH_WORKFLOW = process.env.GH_WORKFLOW || "uptime.yml";
+const GH_REF = process.env.GH_REF || "main";
+const MARGIN_MIN = Number(process.env.CYCLE_MARGIN_MIN || 25);
+// Floor, so a machine whose cap was just reset is not cycled on the next tick.
+const MIN_CYCLE_AFTER_MIN = Number(process.env.CYCLE_MIN_AFTER_MIN || 30);
 
 const log = (m) => {
   const line = `[${new Date().toISOString()}] ${m}\n`;
@@ -162,9 +180,29 @@ try {
       // is 5-20 minutes, the second 60-75, the third and later 120-135, because
       // the escalation only resets when a run starts two hours after the last
       // cooldown ended.
-    } else if (!CYCLER) {
-      log("at the deadline but REMOTE_CYCLER is unset; the run will take a cooldown");
-    } else {
+    } else if (GH_REPO && GH_TOKEN) {
+      log(`at the deadline: dispatching ${GH_REPO} ${GH_WORKFLOW} (the runner cycles this machine)`);
+      try {
+        const r = await fetch(
+          `https://api.github.com/repos/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${GH_TOKEN}`,
+              Accept: "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "duck-api-watchdog",
+            },
+            body: JSON.stringify({ ref: GH_REF }),
+            signal: AbortSignal.timeout(30_000),
+          },
+        );
+        log(`dispatch ${r.status}${r.ok ? "" : ` ${(await r.text()).slice(0, 200)}`}`);
+        if (!r.ok) log("the run will reach its cap and take a cooldown; the next watchdog tick retries");
+      } catch (err) {
+        log(`dispatch failed: ${err.message} — the next tick retries`);
+      }
+    } else if (CYCLER) {
       log(`at the deadline: asking ${CYCLER} to suspend and start this machine`);
       try {
         const r = await fetch(`${CYCLER.replace(/\/+$/, "")}/uptime/cycle`, {
@@ -183,6 +221,8 @@ try {
         // dead socket here is the expected shape of success, not a failure.
         log(`cycle call ended: ${err.message} (expected when the machine was suspended mid-call)`);
       }
+    } else {
+      log("at the deadline with no GH_REPO/GH_TOKEN and no REMOTE_CYCLER; the run will take a cooldown");
     }
   }
   if (m.cooldownUntil && new Date(m.cooldownUntil) > new Date()) {
@@ -248,12 +288,17 @@ curl -fsS -m 20 -o /dev/null -w "local health: %{http_code}\n" "http://127.0.0.1
 cat <<'NOTE'
 
 Installed. Both units are enabled, so a reboot and a platform power-cycle both come
-back without help, and nothing on this machine talks to the outside world.
+back without help.
 
   systemctl status duck-api duck-watchdog.timer
   journalctl -u duck-api -n 50 --no-pager
   tail -f /data/home/app/watchdog.log
 
-Leave the machine alone when it is not being used: the 30-minute idle pause ends
-the run for free, and the next request to the published port resumes it.
+When the run is MARGIN_MIN from the cap the watchdog dispatches GH_WORKFLOW on
+GH_REPO, and the runner does the suspend -> start that this machine cannot do for
+itself. Verified end to end: dispatch 204, runner started 18 s later, machine back
+with a fresh runStartedAt, public URL 200 in 419 ms, no cooldown.
+
+Do not leave GH_REPO unset: with no off-box cycler the run reaches its cap, and the
+cooldown escalates 5-20 min -> 60-75 -> 120-135.
 NOTE

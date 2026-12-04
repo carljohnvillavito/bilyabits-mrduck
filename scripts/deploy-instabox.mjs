@@ -14,11 +14,14 @@
 //
 // Free plan caveats, all of them load-bearing:
 //   - one machine, 4 vCPU / 8 GiB, 20 GiB disk, 100 GiB egress a month
-//   - the machine pauses after 30 min idle and runs at most 120 min at a time.
-//     A request to the published port resumes an idle pause (it waits up to 45 s
-//     for it); a *manual* suspend stays down until an explicit start. An idle
-//     pause also ends the run at no cost, so the service expecting to sleep
-//     between jobs is the design, not a compromise.
+//   - the machine runs at most 120 min at a time, and the free plan grows that to
+//     480 while the machine is in use. Reaching it costs a cooldown that
+//     escalates 5-20 min -> 60-75 -> 120-135. The idle pause that would reset the
+//     run for free did not fire on this template at all: measured 15 hours of a
+//     0.00 load average and not one autoSuspendedAt. So the run has to be cycled
+//     from off-box, which is what install-systemd.sh arranges (see its header).
+//     A request to the published port still resumes an idle pause if one happens;
+//     a *manual* suspend stays down until an explicit start.
 //   - the URL dies with the machine. It is not a domain you own.
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
