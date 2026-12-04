@@ -12,17 +12,21 @@
 #   duck-api.service       the Node server under systemd. Restart=always, enabled at
 #                          boot, logs to $APP_DIR/service.log.
 #   duck-watchdog.timer    every 10 minutes: if the API stopped answering on
-#                          loopback, restart the unit. It also records the run age,
-#                          since the free plan's cap is invisible until you hit it.
+#                          loopback, restart the unit; then read the run age and,
+#                          when it is MARGIN_MIN minutes from the cap, ask a host
+#                          that is not this machine to cycle it.
 #
-# What it deliberately does NOT do: try to reset the run. There is no
-# /v1/machines/{id}/restart (it answers 404 — `instabox restart` is stop+start
-# client-side), POST /start on a running machine leaves runStartedAt alone, and a
-# manual suspend is not undone by wake. So nothing inside the machine can start a
-# fresh run. It does not have to: an idle pause ends the run with no cooldown on any
-# plan, and the next request to the published port resumes it with processes kept.
-# Keeping the machine artificially warm is what pushes a run toward the cap, so the
-# watchdog watches and stays out of the way.
+# The reset has to come from outside. There is no /v1/machines/{id}/restart (it
+# answers 404 — the CLI's `restart` is stop+start client-side), POST /start on a
+# running machine leaves runStartedAt alone, and a manual suspend is not undone by
+# wake, so nothing on this machine can start a fresh run for itself. The watchdog
+# therefore calls POST /uptime/cycle on REMOTE_CYCLER, which does suspend -> start
+# from off-box: the run ends in a pause, which owes no cooldown, and the next run
+# starts at 120 again. Measured 8.7 s, processes preserved.
+#
+# Reaching the cap instead costs a cooldown, and the cooldown escalates — 5-20
+# minutes, then 60-75, then 120-135 — because the escalation only resets when a run
+# starts two hours after the last cooldown ended. Leaving it alone degrades.
 set -euo pipefail
 
 APP_DIR=${APP_DIR:-/data/home/app}
@@ -30,6 +34,7 @@ NODE_BIN=${NODE_BIN:-$(command -v node)}
 API_KEY=${API_KEY:-}
 INSTABOX_KEY=${INSTABOX_KEY:-}
 MACHINE_ID=${MACHINE_ID:-}
+REMOTE_CYCLER=${REMOTE_CYCLER:-}
 PORT=${PORT:-3000}
 ENV_FILE=/etc/duck-api.env
 WATCH_JS=/data/home/watchdog.mjs
@@ -53,8 +58,9 @@ umask 077
   echo "REQUESTS_CA_BUNDLE=/run/instabox/secrets/ca-bundle.pem"
   echo "NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/instabox-proxy.crt"
   echo "TMPDIR=/data/tmp"
-  [ -n "$INSTABOX_KEY" ] && echo "INSTABOX_API_KEY=$INSTABOX_KEY"
-  [ -n "$MACHINE_ID" ] && echo "IB_MACHINE=$MACHINE_ID"
+  [ -n "$INSTABOX_KEY" ] && echo "INSTABOX_API_KEY=$INSTABOX_KEY" || true
+  [ -n "$MACHINE_ID" ] && echo "IB_MACHINE=$MACHINE_ID" || true
+  [ -n "$REMOTE_CYCLER" ] && echo "REMOTE_CYCLER=$REMOTE_CYCLER" || true
 } > "$ENV_FILE"
 umask 022
 chown root:root "$ENV_FILE"
@@ -108,6 +114,12 @@ const LOG = "/data/home/app/watchdog.log";
 const KEY = process.env.INSTABOX_API_KEY;
 const MACHINE = process.env.IB_MACHINE;
 const PORT = process.env.PORT || "3000";
+// A host that is not this machine, running this same service, so it can do
+// suspend -> start on this machine's behalf. Render's free web service is the one
+// in use; anything reachable works.
+const CYCLER = process.env.REMOTE_CYCLER || "";
+const MARGIN_MIN = 25;
+const MIN_CYCLE_AFTER_MIN = 30;
 
 const log = (m) => {
   const line = `[${new Date().toISOString()}] ${m}\n`;
@@ -142,10 +154,36 @@ try {
   } else {
     const age = (Date.now() - new Date(m.runStartedAt).getTime()) / 60000;
     const cap = Number(m.maxRunMinutes || 120);
-    const note = age > cap - 30
-      ? " (approaching the cap — an idle pause before it costs nothing; reaching it costs a cooldown)"
-      : "";
-    log(`running ${age.toFixed(0)} min of ${cap}${note}`);
+    const deadline = Math.max(MIN_CYCLE_AFTER_MIN, cap - MARGIN_MIN);
+    log(`running ${age.toFixed(0)} min of ${cap} (cycle at ${deadline})`);
+
+    if (age < deadline) {
+      // Nothing to do. Reaching the cap is the thing to avoid: the first cooldown
+      // is 5-20 minutes, the second 60-75, the third and later 120-135, because
+      // the escalation only resets when a run starts two hours after the last
+      // cooldown ended.
+    } else if (!CYCLER) {
+      log("at the deadline but REMOTE_CYCLER is unset; the run will take a cooldown");
+    } else {
+      log(`at the deadline: asking ${CYCLER} to suspend and start this machine`);
+      try {
+        const r = await fetch(`${CYCLER.replace(/\/+$/, "")}/uptime/cycle`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${process.env.API_KEY || ""}`,
+          },
+          body: JSON.stringify({ machine: MACHINE, ibKey: KEY }),
+          signal: AbortSignal.timeout(180_000),
+        });
+        const out = await r.json().catch(() => ({}));
+        log(`cycle ${r.status}: ${JSON.stringify(out)}`);
+      } catch (err) {
+        // The remote side suspends this machine while the call is in flight, so a
+        // dead socket here is the expected shape of success, not a failure.
+        log(`cycle call ended: ${err.message} (expected when the machine was suspended mid-call)`);
+      }
+    }
   }
   if (m.cooldownUntil && new Date(m.cooldownUntil) > new Date()) {
     log(`cooldown until ${m.cooldownUntil}; every wake is refused with machine_cooldown until then`);

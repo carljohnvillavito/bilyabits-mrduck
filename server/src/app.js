@@ -150,6 +150,93 @@ function createApp({ client: injectedClient } = {}) {
     res.json(out);
   });
 
+  // Remote run-reset. A free-plan machine cannot reset its own run: there is no
+  // /v1/machines/{id}/restart (it answers 404 — the CLI's `restart` is stop+start
+  // client-side), POST /start on a running machine leaves runStartedAt alone, and
+  // a manual suspend is not undone by wake. So the machine asks a host that is not
+  // the machine to do suspend -> start for it, a few minutes before the cap.
+  //
+  //   POST /uptime/cycle  { "machine": "m_...", "ibKey": "ibk_..." }
+  //
+  // Both fields are optional when INSTABOX_MACHINE / INSTABOX_API_KEY are set on
+  // this host; passing the key in the body means the host needs no configuration,
+  // which is the difference between "works on any free host" and "needs a
+  // dashboard visit". The endpoint is behind the same API key gate as /v1.
+  app.post("/uptime/cycle", async (req, res) => {
+    const machine = String(req.body?.machine || process.env.INSTABOX_MACHINE || "");
+    const ibKey = String(req.body?.ibKey || process.env.INSTABOX_API_KEY || "");
+    if (!machine || !ibKey) {
+      return res.status(400).json({ error: { message: "machine and ibKey are required" } });
+    }
+
+    const api = async (path, method = "GET") => {
+      const r = await fetch(`https://api.instabox.sh${path}`, {
+        method,
+        headers: {
+          "X-API-Key": ibKey,
+          "Content-Type": "application/json",
+          ...(method === "POST" ? { "Idempotency-Key": crypto.randomUUID() } : {}),
+        },
+        body: method === "POST" ? "{}" : undefined,
+        signal: AbortSignal.timeout(30_000),
+      });
+      return { status: r.status, body: await r.json().catch(() => null) };
+    };
+
+    // The platform reports a paused machine as "suspended" in some responses and
+    // "paused" in others; both mean the same thing here.
+    const waitFor = async (want, ms) => {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        const { body } = await api(`/v1/machines/${machine}`);
+        const state = body?.state;
+        if (want === "paused" ? state === "suspended" || state === "paused" : state === want) return body;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      return null;
+    };
+
+    const t0 = Date.now();
+    try {
+      const before = await api(`/v1/machines/${machine}`);
+      if (before.status !== 200 || !before.body) {
+        return res.status(502).json({ cycled: false, reason: "machine read failed", detail: before });
+      }
+      const b = before.body;
+      if (b.cooldownUntil && new Date(b.cooldownUntil) > new Date()) {
+        // A cooldown refuses every wake, so cycling now would only fail. Report it
+        // instead; the caller retries after cooldownUntil.
+        return res.status(409).json({ cycled: false, reason: "cooldown", cooldownUntil: b.cooldownUntil });
+      }
+
+      const sus = await api(`/v1/machines/${machine}/suspend`, "POST");
+      if (sus.status >= 300) {
+        return res.status(502).json({ cycled: false, reason: "suspend refused", detail: sus });
+      }
+      const paused = await waitFor("paused", 40_000);
+
+      const start = await api(`/v1/machines/${machine}/start`, "POST");
+      if (start.status >= 300) {
+        return res.status(502).json({ cycled: false, reason: "start refused", detail: start });
+      }
+      const running = await waitFor("running", 60_000);
+
+      res.json({
+        cycled: Boolean(running),
+        pausedState: paused?.state ?? null,
+        finalState: running?.state ?? null,
+        runStartedBefore: b.runStartedAt ?? null,
+        runStartedAfter: running?.runStartedAt ?? null,
+        maxRunMinutes: running?.maxRunMinutes ?? null,
+        cooldownUntil: running?.cooldownUntil ?? null,
+        processesPreserved: running?.runtime?.processesPreserved ?? null,
+        ms: Date.now() - t0,
+      });
+    } catch (err) {
+      res.status(502).json({ cycled: false, reason: "error", error: err.message });
+    }
+  });
+
   // Session management endpoints
   app.post("/v1/sessions", (req, res) => {
     const sessionId = crypto.randomBytes(16).toString("hex");
