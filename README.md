@@ -896,7 +896,7 @@ the exec `stdin` channel — which is capped at 1 MiB, so only the server tree
 goes, as base64 — runs `npm ci --omit=dev`, `nohup`s the process, publishes the
 port, then polls `/health` on the public URL until it answers.
 
-Verified on `https://3000-agrdy37armfrasgfue2lvjd64y.instabox.tech`:
+Verified on a live `agent-browser` machine (hostname redacted):
 
 | check | result |
 |---|---|

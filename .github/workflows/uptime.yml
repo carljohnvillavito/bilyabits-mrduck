@@ -11,8 +11,18 @@ name: uptime
 # The machine authenticates the dispatch with a token in /etc/duck-api.env, so this
 # workflow is the off-box half of a cycle that starts on the box. No phone, no
 # external scheduler account.
+#
+# `dry_run` proves the runner can see its secrets without spending a run: it checks
+# that the three secrets resolve and that the public URL answers, then stops. Use it
+# after moving repositories or rotating secrets, when the alternative is suspending
+# the live service to find out.
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "check secrets + public URL, do not suspend"
+        type: boolean
+        default: false
 
 jobs:
   cycle:
@@ -25,7 +35,33 @@ jobs:
         with:
           node-version: "22"
 
+      - name: secrets resolve
+        env:
+          INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
+          PUBLIC_URL: ${{ secrets.DUCK_PUBLIC_URL }}
+          IB_MACHINE: ${{ secrets.INSTABOX_MACHINE }}
+        run: |
+          set -e
+          for name in INSTABOX_API_KEY PUBLIC_URL IB_MACHINE; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name secret is empty — set it in Settings -> Secrets"
+              exit 1
+            fi
+            echo "$name: set"
+          done
+          echo "secrets: ok"
+
+      - name: public URL answers
+        env:
+          PUBLIC_URL: ${{ secrets.DUCK_PUBLIC_URL }}
+        run: |
+          set -e
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$PUBLIC_URL/health")
+          echo "GET /health -> $code"
+          test "$code" = "200"
+
       - name: suspend -> start, verify, report
+        if: ${{ inputs.dry_run != true && inputs.dry_run != 'true' }}
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
           PUBLIC_URL: ${{ secrets.DUCK_PUBLIC_URL }}
