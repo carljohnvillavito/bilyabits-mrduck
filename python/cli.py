@@ -124,12 +124,20 @@ def run(args: argparse.Namespace) -> int:
             counter["n"] += 1
             saved.append(save_image(img, outdir, counter["n"]))
 
+        def on_retry(msg):
+            # The spinner owns the same line on a TTY; clear it first so the
+            # reason is readable, then let the spinner reclaim the line.
+            if sys.stderr.isatty():
+                sys.stderr.write("\r\033[K")
+            print(msg, file=sys.stderr, flush=True)
+
         chat_options = {
             "conversationId": args.conversation_id,
             "webSearch": args.web_search,
             "imageGeneration": args.image_generation,
             "canUseTools": args.can_use_tools,
             "onImage": on_image,
+            "onRetry": on_retry,
         }
 
         # Use local server endpoint if session provided

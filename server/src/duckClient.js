@@ -46,6 +46,15 @@ const INPUT_ERRORS = new Set([
   "ERR_CONVERSATION_LIMIT",
 ]);
 
+// 418 ERR_CHALLENGE and 429 ERR_RATE_LIMIT are gates, not proof expiry: the
+// gate opens by waiting. Re-handshaking the instant one lands re-arms it, which
+// is how a single gated request used to burn every attempt in under a minute.
+const GATE = {
+  base: { 418: 8000, 429: 12000 },
+  fallback: 3000,
+  max: 60000,
+};
+
 class DuckError extends Error {
   constructor(message, status = null, permanent = false) {
     super(message);
@@ -178,6 +187,9 @@ class DuckClient {
     this._proofAt = 0;
     this._proofInflight = null;
     this._proofTTL = 180000;
+    // Minting a challenge is the gate-attracting operation; never mint faster
+    // than the floor, reuse the proof on clean sockets instead.
+    this._mintFloor = 15000;
     // The proof is bound to the socket it was issued on, so handshake and chat
     // share one long-lived agent.
     this._agent = null;
@@ -192,8 +204,11 @@ class DuckClient {
 
   // Single-flight: concurrent callers await the same handshake, never race it.
   async _getProof(force = false) {
-    const fresh = this._proof && Date.now() - this._proofAt < this._proofTTL;
-    if (!force && fresh) return this._proof;
+    const age = Date.now() - this._proofAt;
+    const fresh = this._proof && age < this._proofTTL;
+    // `force` means "the server rejected this proof", not "mint at any cost":
+    // a proof younger than the mint floor is retried on new sockets first.
+    if (fresh && (!force || age < this._mintFloor)) return this._proof;
     if (this._proofInflight) return this._proofInflight;
     this._proofInflight = (async () => {
       const agent = this._getAgent();
@@ -402,14 +417,16 @@ class DuckClient {
 
     let last = "";
     let status = null;
-    let forceRefresh = false;
-    const agent = this._getAgent();
-    for (let attempt = 0; attempt < 4; attempt++) {
+    // Mint on entry so the first attempt never pays for a handshake it does not
+    // need; refreshes happen only after a gate has been waited out.
+    let refresh = true;
+    let gateStreak = 0;
+    for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        // Reuse the cached proof; only re-handshake when it expired (418) or
-        // the very first call. Re-handshaking on 429 just burns more quota.
-        const proof = await this._getProof(forceRefresh);
-        forceRefresh = false;
+        // Re-read the agent every attempt: a gate resets it (this.close()).
+        const agent = this._getAgent();
+        const proof = await this._getProof(refresh);
+        refresh = false;
 
         const res = await this._request(
           agent,
@@ -424,8 +441,8 @@ class DuckClient {
         }
         status = res.statusCode;
         const bodyText = await this._text(res);
-        last = bodyText.slice(0, 200);
-        // Upstream sends 429 for both throttling and hard limits, so the JSON
+        last = bodyText.slice(0, 400);
+        // Upstream sends 418/429 for both gating and hard limits, so the JSON
         // `type` decides whether another attempt can possibly succeed.
         let bodyType = null;
         try {
@@ -433,28 +450,40 @@ class DuckClient {
         } catch {
           /* not JSON: treat as a transport-level status */
         }
+        debug(`attempt ${attempt + 1} status=${status} type=${bodyType || "-"}`);
         if (bodyType && INPUT_ERRORS.has(bodyType)) {
           throw new DuckError(`${bodyType}: ${last}`, status, true);
         }
         // 404/403 = model gated for this session; retrying won't help.
         if (!this._retryable(status)) throw new DuckError(`chat ${status}: ${last}`, status);
-        // 418 = challenge expired; refresh the proof before the next attempt.
-        if (status === 418) forceRefresh = true;
+        // Gate: wait it out first; the proof is refreshed after the sleep.
+        refresh = status === 418 || status === 429;
       } catch (e) {
         if (e instanceof DuckError && e.permanent) throw e;
         if (e instanceof DuckError && e.status != null && !this._retryable(e.status)) throw e;
         status = e instanceof DuckError ? e.status : null;
-        last = String((e && e.message) || e).slice(0, 200);
-        forceRefresh = status === 418;
+        last = String((e && e.message) || e).slice(0, 400);
+        refresh = status === 418 || status === 429;
       }
-      debug(`attempt ${attempt + 1} status=${status} ${last}`);
+      debug(`attempt ${attempt + 1} status=${status} ${last.slice(0, 160)}`);
+      if (attempt === 4) break;
       // duck.ai throttles by IP with a cooldown. 429 needs a long wait so the
-      // window clears; other retryables back off shorter. Jitter avoids sync.
-      const base = status === 429 ? 15000 : 3000;
-      const backoff = Math.min(base * 2 ** attempt + Math.floor(Math.random() * 1500), 90000);
+      // window clears; 418 climbs slower. Jitter keeps two clients from
+      // re-syncing on the same edge.
+      const base = GATE.base[status] || GATE.fallback;
+      const backoff = Math.min(base * 2 ** attempt + Math.floor(Math.random() * 2000), GATE.max);
       await sleep(backoff);
+      if (status === 418 || status === 429) {
+        gateStreak += 1;
+        // New sockets every gate; a fresh challenge only every second one.
+        // Minting is the operation the gate punishes, so try the proof we
+        // already hold on clean sockets before spending another handshake.
+        this.close();
+        if (gateStreak % 2 === 0) this._proof = null;
+        refresh = gateStreak % 2 === 0;
+      }
     }
-    throw new DuckError(`chat failed after 4 attempts: ${last}`, status);
+    throw new DuckError(`chat failed after 5 attempts: ${last}`, status);
   }
 
   _retryable(status) {
@@ -511,4 +540,4 @@ class DuckClient {
   }
 }
 
-module.exports = { DuckClient, DuckError, BASE, UA, solveChallenge };
+module.exports = { DuckClient, DuckError, BASE, UA, solveChallenge, GATE };

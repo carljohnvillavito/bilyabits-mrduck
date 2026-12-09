@@ -17,6 +17,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -25,6 +26,7 @@ import httpx
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = "https://duck.ai"
+ALT_BASE = "https://duckduckgo.com"
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
@@ -32,6 +34,28 @@ UA = (
 
 # The solver writes a temp file per call; keep concurrent solves from colliding.
 _SOLVE_LOCK = threading.Lock()
+
+DEBUG = os.environ.get("DUCK_DEBUG") == "1"
+
+
+def debug(*args) -> None:
+    if DEBUG:
+        print("[duck]", *args, file=sys.stderr, flush=True)
+
+
+# Deterministic upstream rejections: the same payload fails the same way, so
+# retrying only burns quota and wall-clock time.
+INPUT_ERRORS = {
+    "ERR_INPUT_LIMIT",
+    "ERR_BAD_REQUEST",
+    "ERR_UNSUPPORTED_MODEL",
+    "ERR_CONVERSATION_LIMIT",
+}
+
+# 418 ERR_CHALLENGE and 429 ERR_RATE_LIMIT are both *gates*, not proof expiry.
+# Re-handshaking the instant one lands is what turns a 20-second cooldown into a
+# multi-minute block: the gate is opened by waiting, not by solving again.
+GATE_BASE_WAIT = {418: 8.0, 429: 12.0}
 
 
 class DuckError(RuntimeError):
@@ -92,6 +116,23 @@ def sniff_image_mime(b64: str) -> str:
     return "image/jpeg"
 
 
+def error_info(text: str) -> tuple[str | None, str | None]:
+    """Pull (type, overrideCode) out of an upstream JSON error body.
+
+    A gated request answers HTTP 418/429 with
+    `{"action":"error","status":418,"type":"ERR_CHALLENGE","overrideCode":"d78d",...}`
+    instead of an SSE frame, so the type has to be read from the body to tell a
+    cooldown apart from a payload the server will never accept.
+    """
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return data.get("type"), data.get("overrideCode")
+
+
 def parse_quota(text: str) -> dict | None:
     """Parse status body's fixedCostWindowUsage into a quota verdict."""
     try:
@@ -111,14 +152,15 @@ def parse_quota(text: str) -> dict | None:
 
 
 class DuckClient:
-    def __init__(self, ua: str = UA, timeout: float = 90.0):
+    def __init__(self, ua: str = UA, timeout: float = 90.0, base: str | None = None):
         self.ua = ua
         self.timeout = timeout
-        self.http = httpx.Client(
-            timeout=timeout,
-            follow_redirects=True,
-            headers={"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"},
-        )
+        # duckduckgo.com fronts the identical /duckchat/v1 surface on different
+        # edge infrastructure. When one origin gates this IP the other often
+        # still answers, so the client can fail over between them.
+        self.base = (base or os.environ.get("DUCK_BASE") or BASE).rstrip("/")
+        self.alt_base = (os.environ.get("DUCK_ALT_BASE") or ALT_BASE).rstrip("/")
+        self.http = self._new_http()
         self.fe_version = ""
         self.jsa = ""
         # Challenge proof is valid for a window; cache it so a conversation
@@ -126,14 +168,55 @@ class DuckClient:
         self._proof = None
         self._proof_ts = 0.0
         self._proof_ttl = 180.0
+        # Minting a challenge is the expensive, gate-attracting operation:
+        # reuse the cached proof between calls and never mint faster than the
+        # floor, which is what stops a retry loop from extending its own block.
+        self._mint_floor = 15.0
+        self._last_mint = 0.0
+
+    def _new_http(self):
+        # Hosts behind a TLS-intercepting egress proxy need that proxy's CA; the
+        # node service takes it as NODE_EXTRA_CA_CERTS, python as DUCK_CA_BUNDLE.
+        ca = os.environ.get("DUCK_CA_BUNDLE") or os.environ.get("SSL_CERT_FILE")
+        return httpx.Client(
+            timeout=self.timeout,
+            follow_redirects=True,
+            verify=ca or True,
+            headers={"User-Agent": self.ua, "Accept-Language": "en-US,en;q=0.9"},
+        )
+
+    def _reset(self, keep_proof: bool = False) -> None:
+        """Drop the connection pool.
+
+        The gate is enforced per connection + per IP: replaying a fresh proof
+        down sockets the server already marked keeps it marked. New sockets are
+        the only thing that clears the per-connection half of that.
+
+        `keep_proof` reuses the current proof on the new sockets. Handing the
+        same proof to a different edge is free; minting another challenge is the
+        operation the gate actually punishes, so it is the last thing tried.
+        """
+        try:
+            self.http.close()
+        except Exception:
+            pass
+        self.http = self._new_http()
+        if not keep_proof:
+            self._proof = None
+            self._proof_ts = 0.0
 
     def _get_proof(self, force: bool = False) -> str:
-        if not force and self._proof and (time.time() - self._proof_ts) < self._proof_ttl:
+        now = time.time()
+        age = now - self._proof_ts
+        # `force` means "the server rejected this proof", not "mint at any cost":
+        # a proof younger than the mint floor is reused on new sockets first.
+        if self._proof and age < self._proof_ttl and (not force or age < self._mint_floor):
             return self._proof
         self.bootstrap()
         self.jsa = self.build_proof(self.solve(self.fetch_challenge()))
         self._proof = self.jsa
         self._proof_ts = time.time()
+        self._last_mint = self._proof_ts
         return self.jsa
 
     def usage(self) -> dict:
@@ -142,13 +225,13 @@ class DuckClient:
 
     def _status_text(self) -> str:
         r = self.http.get(
-            BASE + "/duckchat/v1/status",
+            self.base + "/duckchat/v1/status",
             headers={"x-vqd-accept": "1", "x-fe-version": self.fe_version},
         )
         return r.text
 
     def bootstrap(self) -> "DuckClient":
-        r = self.http.get(BASE + "/")
+        r = self.http.get(self.base + "/")
         r.raise_for_status()
         tag = re.search(r'data-version-tag="([^"]*)"', r.text)
         sha = re.search(r'data-version-sha="([^"]*)"', r.text)
@@ -157,13 +240,13 @@ class DuckClient:
 
     def fetch_challenge(self) -> str:
         r = self.http.get(
-            BASE + "/duckchat/v1/status",
+            self.base + "/duckchat/v1/status",
             headers={
                 "x-vqd-accept": "1",
                 "Cache-Control": "no-store",
                 "x-fe-version": self.fe_version,
-                "Origin": BASE,
-                "Referer": BASE + "/",
+                "Origin": self.base,
+                "Referer": self.base + "/",
             },
         )
         raw = r.headers.get("x-vqd-hash-1")
@@ -171,10 +254,13 @@ class DuckClient:
             quota = parse_quota(r.text)
             if quota and quota.get("blocked"):
                 raise DuckError(f"daily quota exhausted (resets {quota.get('resetAt')})", 429, True)
+            etype, override = error_info(r.text)
             # 200 without a challenge header is a transient soft-block; treat as
-            # retryable (418) so the caller refreshes instead of failing hard.
+            # retryable (418) so the caller cools down instead of failing hard.
             code = 418 if r.status_code == 200 else r.status_code
-            raise DuckError(f"no challenge (HTTP {r.status_code}): {r.text[:200]}", code)
+            detail = f" type={etype}" if etype else ""
+            detail += f" override={override}" if override else ""
+            raise DuckError(f"no challenge (HTTP {r.status_code}{detail}): {r.text[:200]}", code)
         return base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace")
 
     def solve(self, js_source: str) -> dict:
@@ -192,10 +278,12 @@ class DuckClient:
             finally:
                 os.unlink(path)
         if out.returncode != 0 or not out.stdout.strip():
-            raise DuckError(f"challenge runner failed: {out.stderr[:400]}")
+            # Local solver failure (missing node module, jsdom crash). It is
+            # deterministic — retrying the same process cannot fix it.
+            raise DuckError(f"challenge runner failed: {out.stderr[:400]}", permanent=True)
         result = json.loads(out.stdout)
         if "__error" in result:
-            raise DuckError(f"challenge error: {result['__error'][:400]}")
+            raise DuckError(f"challenge error: {result['__error'][:400]}", permanent=True)
         return result
 
     def build_proof(self, solved: dict) -> str:
@@ -204,7 +292,7 @@ class DuckClient:
         meta = dict(solved.get("meta") or {})
         meta.update(
             {
-                "origin": BASE,
+                "origin": self.base,
                 "stack": (
                     "Error\nat l (https://duck.ai/dist/duckai-dist/entry.duckai.js:2:2129171)\n"
                     "at async https://duck.ai/dist/duckai-dist/entry.duckai.js:2:1859809"
@@ -220,14 +308,14 @@ class DuckClient:
         self.bootstrap()
         raw = None
         r = self.http.get(
-            BASE + "/duckchat/v1/status",
-            headers={"x-vqd-accept": "1", "x-fe-version": self.fe_version, "Origin": BASE, "Referer": BASE + "/"},
+            self.base + "/duckchat/v1/status",
+            headers={"x-vqd-accept": "1", "x-fe-version": self.fe_version, "Origin": self.base, "Referer": self.base + "/"},
         )
         raw = r.headers.get("x-vqd-hash-1")
-        headers = {"x-fe-version": self.fe_version, "Origin": BASE, "Referer": BASE + "/"}
+        headers = {"x-fe-version": self.fe_version, "Origin": self.base, "Referer": self.base + "/"}
         if raw:
             headers["X-Vqd-Hash-1"] = raw
-        mr = self.http.get(BASE + "/duckchat/v1/models", headers=headers)
+        mr = self.http.get(self.base + "/duckchat/v1/models", headers=headers)
         mr.raise_for_status()
         data = mr.json()
         if not isinstance(data, list):
@@ -263,8 +351,8 @@ class DuckClient:
         h = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            "Origin": BASE,
-            "Referer": BASE + "/",
+            "Origin": self.base,
+            "Referer": self.base + "/",
             "x-fe-version": self.fe_version,
             "x-fe-signals": b64_json(
                 {
@@ -294,10 +382,17 @@ class DuckClient:
             h["x-duckai-client-tools"] = json.dumps({"version": 1, "capabilities": caps})
         return h
 
-    def stream(self, model: str, messages: list[dict], options: dict | None = None, retries: int = 4):
-        """Yield text deltas from the SSE stream, refreshing the challenge on 418."""
+    def stream(self, model: str, messages: list[dict], options: dict | None = None, retries: int = 6):
+        """Yield text deltas from the SSE stream, waiting out upstream gates.
+
+        418/429 are cooldowns, not proof expiry. The order matters: sleep, drop
+        the socket pool, *then* re-handshake. Solving the challenge while still
+        inside the penalty window re-arms the penalty, which is how a single
+        gated request used to burn all four attempts in under thirty seconds.
+        """
         opts = options or {}
         on_image = opts.get("onImage")
+        on_retry = opts.get("onRetry")
         body = {
             "model": model,
             "messages": to_parts(messages),
@@ -311,15 +406,22 @@ class DuckClient:
         # conversationId / webSearch / imageGeneration are NOT body fields -
         # truthy values return 400. Tools go in headers; memory resends history.
         payload = json.dumps(body)
+        debug(f"body={len(payload)}B msgs={len(messages)} model={model} "
+              f"tools=web:{bool(opts.get('webSearch'))}/img:{bool(opts.get('imageGeneration'))}")
         last, status = "", None
-        force = False
+        # Proof is minted on entry, so the first attempt never pays a handshake
+        # it does not need; refreshes happen only after a gate has been waited out.
+        refresh = True
+        budget = float(os.environ.get("DUCK_RETRY_BUDGET_S", "240"))
+        waited = 0.0
+        gate_streak = 0
         for attempt in range(retries):
             try:
-                self.jsa = self._get_proof(force)
-                force = False
+                self.jsa = self._get_proof(refresh)
+                refresh = False
                 with self.http.stream(
                     "POST",
-                    BASE + "/duckchat/v1/chat",
+                    self.base + "/duckchat/v1/chat",
                     headers=self._chat_headers(
                         {"webSearch": opts.get("webSearch"), "imageGeneration": opts.get("imageGeneration")}
                     ),
@@ -337,7 +439,13 @@ class DuckClient:
                             except json.JSONDecodeError:
                                 continue
                             if ev.get("action") == "error":
-                                raise DuckError(ev.get("status") or ev.get("type") or "duck error")
+                                etype = ev.get("type") or "ERR_UPSTREAM"
+                                estatus = ev.get("status") if isinstance(ev.get("status"), int) else None
+                                raise DuckError(
+                                    f"{etype}{': ' + ev['message'] if ev.get('message') else ''}",
+                                    estatus,
+                                    etype in INPUT_ERRORS or estatus in (400, 404, 413),
+                                )
                             data = ev.get("data")
                             if isinstance(data, dict) and isinstance(data.get("b64Image"), str) and data["b64Image"]:
                                 if on_image:
@@ -355,12 +463,17 @@ class DuckClient:
                                 yield msg
                         return
                     status = r.status_code
-                    last = r.read().decode("utf-8", "replace")[:200]
-                if status not in (418, 429) and (status is None or status < 500):
-                    # 404/403 = model gated for this session; retrying won't help.
-                    raise DuckError(f"chat {status}: {last}", status=status)
-                # 418 = challenge expired; refresh the proof before the next try.
-                force = status == 418
+                    raw = r.read().decode("utf-8", "replace")
+                    last = raw[:400]
+                    etype, override = error_info(raw)
+                    debug(f"attempt {attempt + 1} status={status} type={etype} override={override}")
+                    if etype in INPUT_ERRORS:
+                        raise DuckError(f"{etype}: {raw[:200]}", status, True)
+                    if status not in (418, 429) and status < 500:
+                        # 404/403 = model gated for this session; retrying won't help.
+                        raise DuckError(f"chat {status}: {last}", status=status)
+                # Gate: wait it out first, refresh the proof afterwards.
+                refresh = status in (418, 429)
             except DuckError as e:
                 st = getattr(e, "status", None)
                 # Quota exhaustion is permanent until reset: fail fast, no backoff.
@@ -369,15 +482,60 @@ class DuckClient:
                 # Non-retryable (e.g. 404 gated) fails fast; 418/429/5xx retry.
                 if st is not None and st not in (418, 429) and st < 500:
                     raise
-                status, last = st, str(e)[:200]
-                force = st == 418
+                status, last = st, str(e)[:400]
+                debug(f"attempt {attempt + 1} error={last[:160]}")
+                refresh = st in (418, 429)
+            except httpx.HTTPError as e:
+                # Timeouts and dropped sockets are transport-level: the proof is
+                # still valid, so keep it and retry on fresh connections.
+                status = None
+                last = f"transport error: {type(e).__name__}: {e}"[:400]
+                debug(f"attempt {attempt + 1} {last}")
+                self._reset()
+                refresh = True
+            if attempt == retries - 1:
+                break
             # duck.ai throttles by IP with a cooldown. 429 needs a long wait so
-            # the window clears; other retryables back off shorter, with jitter.
-            base = 15.0 if status == 429 else 3.0
-            time.sleep(min(base * (2 ** attempt) + random.uniform(0, 1.5), 90.0))
-        raise DuckError(f"chat failed after {retries} attempts: {last}", status=status)
+            # the window clears; 418 backs off slower than a plain 5xx but still
+            # climbs. Jitter keeps two clients from re-syncing on the same edge.
+            base = GATE_BASE_WAIT.get(status, 3.0)
+            wait = min(base * (2 ** attempt) + random.uniform(0, 2.0), 90.0)
+            if waited + wait > budget:
+                debug(f"retry budget {budget:.0f}s spent after {waited:.0f}s")
+                break
+            debug(f"waiting {wait:.1f}s before attempt {attempt + 2}")
+            if on_retry:
+                if status is None:
+                    reason = "transport error"
+                elif status == 429:
+                    reason = "rate-limited"
+                else:
+                    reason = "challenge-gated"
+                on_retry(f"upstream {reason} (HTTP {status or 'no response'}); retrying in "
+                         f"{wait:.0f}s [{attempt + 2}/{retries}, {budget - waited - wait:.0f}s budget left]")
+            time.sleep(wait)
+            waited += wait
+            if status in (418, 429):
+                gate_streak += 1
+                # First gate: same proof, new sockets. Second: spend a mint.
+                # Third: try the other origin, which sits on different edges.
+                if gate_streak % 2 == 1:
+                    self._reset(keep_proof=True)
+                    refresh = False
+                else:
+                    self._reset()
+                    refresh = True
+                if gate_streak >= 3 and self.base != self.alt_base:
+                    self.base, self.alt_base = self.alt_base, self.base
+                    self._reset()
+                    refresh = True
+                    debug(f"failing over to {self.base}")
+        hint = ""
+        if status in (418, 429):
+            hint = " (upstream is gating this IP; wait a minute and retry)"
+        raise DuckError(f"chat failed after {attempt + 1} attempts: {last}{hint}", status=status)
 
-    def chat(self, model: str, messages: list[dict], options: dict | None = None, retries: int = 4) -> str:
+    def chat(self, model: str, messages: list[dict], options: dict | None = None, retries: int = 6) -> str:
         return "".join(self.stream(model, messages, options, retries=retries))
 
     def close(self) -> None:

@@ -140,6 +140,13 @@ function mountAnthropic(app, client) {
       res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
 
+    // Upstream gates can stall the first token for a minute or more; SSE
+    // comments keep the socket alive without confusing an SSE parser.
+    const keepalive = setInterval(() => {
+      if (gone || res.writableEnded) return;
+      res.write(": keepalive\n\n");
+    }, 10000);
+
     send("message_start", {
       type: "message_start",
       message: {
@@ -236,6 +243,7 @@ function mountAnthropic(app, client) {
     } catch (err) {
       send("error", { type: "error", error: { type: "api_error", message: err.message } });
     } finally {
+      clearInterval(keepalive);
       if (!res.writableEnded) res.end();
     }
   });

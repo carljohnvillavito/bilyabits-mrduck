@@ -387,6 +387,13 @@ function createApp({ client: injectedClient } = {}) {
     res.on("close", () => {
       gone = true;
     });
+    // A gated upstream can stall this stream for a minute or more while the
+    // cooldown clears. SSE comments keep intermediaries from dropping an idle
+    // connection; clients ignore frames that do not start with `data:`.
+    const keepalive = setInterval(() => {
+      if (gone || res.writableEnded) return;
+      res.write(": keepalive\n\n");
+    }, 10000);
     let fullResponse = "";
     try {
       for await (const chunk of client.stream(model, effectiveMessages, {
@@ -422,6 +429,7 @@ function createApp({ client: injectedClient } = {}) {
     } catch (err) {
       res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
     } finally {
+      clearInterval(keepalive);
       res.end();
     }
   });

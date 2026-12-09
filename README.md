@@ -107,6 +107,7 @@ Two processes share the same protocol knowledge:
 │   │   └── anthropic.js     /v1/messages adapter
 │   ├── test/
 │   │   ├── agents.test.js   36 live assertions, no mocks
+│   │   ├── gate.test.js     retry policy against a scripted upstream (no network)
 │   │   └── sdk-proof.mjs    vendor-SDK round-trip proof
 │   ├── tools/
 │   │   ├── probe-models.js  chat against named model IDs
@@ -116,6 +117,7 @@ Two processes share the same protocol knowledge:
 ├── python/
 │   ├── duck_client.py       reference client (mirrors duckClient.js)
 │   ├── cli.py               chat CLI with spinner, images, sessions
+│   ├── test_retry.py        retry policy against a scripted upstream (no network)
 │   └── solve_challenge.js   JS challenge harness used by the Python path
 ├── scripts/
 │   └── deploy-render.sh     Render API deploy trigger + status poll
@@ -173,14 +175,19 @@ python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 | `RATE_LIMIT_PER_MIN` | `60` | in-process fixed-window limit per `sessionId` (native) or client IP |
 | `TRUST_PROXY` | unset | set `1` behind a reverse proxy so `req.ip` is the real client |
 | `DUCK_BASE` | `https://duck.ai` | upstream origin; `https://duckduckgo.com` serves the same `/duckchat/v1` surface |
+| `DUCK_ALT_BASE` | `https://duckduckgo.com` | python client only: origin to fail over to after three consecutive gates |
+| `DUCK_RETRY_BUDGET_S` | `240` | python client only: wall-clock cap on gate waits before giving up |
+| `DUCK_CA_BUNDLE` | `$SSL_CERT_FILE` | python client only: CA file for egress proxies that intercept TLS |
+| `DUCK_DEBUG` | unset | `1` logs `[duck]` body size, attempt status, error type and override code to stderr |
 | `HTTPS_PROXY` | unset | egress proxy, `http://` or `socks5://` (also `DUCK_PROXY`). Must be **sticky** — see [Egress](#egress-the-real-constraint) |
 
 Operational notes:
 
 - The rate limiter, session store, and challenge cache are **in-process**. That
   is correct for a single container and wrong for serverless.
-- The challenge proof is bound to the TCP connection that solved it; the client
-  pins a keep-alive agent and caches the proof for 180 seconds.
+- The challenge proof is cached for 180 seconds and reused across sockets; only
+  the mint is rate-limited by upstream, so re-solving on a `418` makes the block
+  worse. See [The gate](#the-gate-418-err_challenge).
 
 ---
 
@@ -493,11 +500,45 @@ and default to `502` on transport failure.
    as base64.
 5. Send the proof in `X-Vqd-Hash-1` on `POST /duckchat/v1/chat`.
 
-**The proof is bound to the TCP/TLS connection that minted it.** A new socket
-needs a new challenge. This is why the Node client pins
-`https.Agent({ keepAlive: true, maxSockets: 1 })` per attempt and caches the
-proof for 180 seconds. `fetch`/undici does not guarantee connection reuse and
-will fail with `418 ERR_CHALLENGE`.
+**The proof is time-bound, not connection-bound (measured).** A proof minted by
+one client was accepted by two other clients on fresh TCP connections, and the
+same proof was accepted four times in a row. What *is* expensive is **minting**:
+challenge handshakes count against the same per-IP budget as chat calls, so a
+retry loop that re-solves on every `418` extends its own block. Both clients
+therefore cache the proof for 180 s, keep it across a rejected attempt, and only
+spend a fresh mint when reusing the old proof on clean sockets has already
+failed.
+
+### The gate (`418 ERR_CHALLENGE`)
+
+`418` is not "the proof expired". The body is JSON, not SSE:
+
+```json
+{"action":"error","status":418,"type":"ERR_CHALLENGE","overrideCode":"d78d",
+ "cd":{"cc":"duckchat","e":0,"er":null,"gk":"d4cd0dabcf4caa22ad92fab40844c786",
+       "i":"3","iadb":1,"o":"<opaque token>","p":"<hash list, on some codes>"}}
+```
+
+Measured against the live endpoint from a residential IP:
+
+| observation | result |
+|---|---|
+| 3 chat calls back-to-back | 4th and later return `429 ERR_RATE_LIMIT` |
+| fresh mint per call, 4 s apart | ~50 % `418`, alternating with `200` |
+| re-minted proof during the block | `418` again — minting does not help |
+| same proof reused, no new mint | `418` while the block holds |
+| a single request after ~90-150 s of quiet | `200` |
+| the same request from a clean IP | `200` immediately |
+
+So the gate is **per source IP and time-based**, it clears in one to a few
+minutes, and hammering it makes it last longer. A shared/CGNAT IP inherits other
+users' pressure, which is the usual reason a single command fails on a fresh
+machine.
+
+Clients must therefore *wait and reuse*, never re-solve on contact:
+`duckduckgo.com` fronts the same `/duckchat/v1` surface on different edge
+infrastructure and answers while `duck.ai` is gating, so both clients can fail
+over to it.
 
 ### Request body schema
 
@@ -562,16 +603,28 @@ MIME is sniffed from the base64 prefix (`/9j/` → JPEG, `iVBORw0KGgo` → PNG).
 
 ### Retry policy
 
+Both clients share one policy: a gate is waited out before anything is re-solved.
+
 | status | behaviour |
 |---|---|
 | `200` | stream |
-| `418` | re-run the challenge, retry (proof cache invalidated) |
-| `429` | exponential backoff, base 15 s, capped 90 s, no re-solve |
+| `418` / `429` | sleep (base 8 s / 12 s, doubling, jittered, 60-90 s cap), drop the socket pool, **reuse the proof**; mint a new challenge only if the reused proof is gated again; from the third consecutive gate, fail over to `duckduckgo.com` |
 | `400`, `404` | fail fast — client/request error, retrying cannot help |
-| `5xx` / transport | retry with backoff |
+| `ERR_INPUT_LIMIT`, `ERR_BAD_REQUEST`, `ERR_CONVERSATION_LIMIT`, `ERR_UNSUPPORTED_MODEL` (in an SSE frame or a JSON body) | fail fast as `permanent` |
+| `5xx` / transport | retry with backoff; a local solver failure is `permanent` |
 | quota blocked | fail fast as `permanent` |
 
-Four attempts total. Jitter is applied to every backoff.
+Six attempts. The Python client also enforces a wall-clock budget
+(`DUCK_RETRY_BUDGET_S`, default 240 s) so a long block surfaces as one clear line
+instead of a five-minute hang, and reports each wait on stderr:
+
+```
+upstream challenge-gated (HTTP 418); retrying in 33s [4/6, 181s budget left]
+```
+
+Everything that reaches the wire is bounded: the retry loop cannot mint faster
+than once per 15 s, and every streamed response is kept alive with SSE comments
+while a gate is being waited out.
 
 ---
 
@@ -1050,6 +1103,21 @@ Coverage:
 
 Last full run: **36 passed, 0 failed**.
 
+### Gate handling (offline)
+
+The retry policy has its own suite on both sides — a scripted upstream that
+answers `418`/`429` and then `200`, so the behaviour is asserted without
+touching the network or the per-IP budget:
+
+```bash
+cd server && node --test test/gate.test.js      # 6 tests
+cd python && python3 -m unittest test_retry -v  # 10 tests
+```
+
+They pin the ordering that fixes the `418` failure mode: *wait → drop the pool →
+reuse the proof → post*, a fresh mint only on the second consecutive gate, and
+fail-fast on input errors.
+
 ### Vendor SDK proof
 
 ```bash
@@ -1080,9 +1148,10 @@ node tools/probe-models.js gpt-6-luna # specific IDs
 
 ### Known-flaky upstream behaviour
 
-- `418 ERR_CHALLENGE` can persist across all four attempts during rapid
-  back-to-back runs and self-clears after a cooldown.
-- `429 ERR_RATE_LIMIT` is per-IP and short-window; space heavy test runs out.
+- `418 ERR_CHALLENGE` is a per-IP cooldown, not proof expiry. It outlives a
+  single retry loop during rapid back-to-back runs and clears in 90-150 s of
+  quiet; re-solving the challenge inside the window makes it last longer.
+  `429 ERR_RATE_LIMIT` is the same budget, shorter window.
 - Daily quota is per-IP; `/v1/usage` is the source of truth.
 
 ---
@@ -1097,13 +1166,15 @@ the body return `400`.
 when truthy; the durable continuation API is not replicated. Sessions in this
 service simply resend `messages`, which is also what agents do natively.
 
-**One pinned connection per attempt.** The JSA proof is socket-bound. Reusing an
-agent across attempts fails; a fresh agent per request works but costs a
-handshake. The compromise: cache the proof for 180 s and reuse the same agent
-for the cached window.
+**One pinned connection per attempt.** The proof itself is reusable across
+sockets (measured), but the gate is enforced per connection as well as per IP,
+so every retry runs on a fresh pool while keeping the proof it already holds.
+Minting is the operation that counts against the budget, so a fresh challenge is
+only spent once reuse has failed.
 
-**Fail fast on `400`/`404`.** Retrying a malformed request burns quota and time.
-Only `418`, `429`, and `5xx` are retryable.
+**Fail fast on `400`/`404` and on the upstream `ERR_*` input classes.** Retrying
+a malformed request burns budget and time. Only `418`, `429`, and `5xx` are
+retryable.
 
 **Quota errors are `permanent`.** A blocked daily window cannot clear within a
 backoff window. Surfacing it in ~1 s beats 90 s of pointless retries.
@@ -1127,7 +1198,8 @@ separate `400`s, each reproducible.
 
 | symptom | cause | fix |
 |---|---|---|
-| `418 ERR_CHALLENGE` repeatedly | proof/connection mismatch or upstream throttle | wait 60 s; confirm keep-alive agent isn't reused across proofs |
+| `418 ERR_CHALLENGE` repeatedly | per-IP cooldown; the IP is shared (CGNAT, VPN, a busy host) or the client re-solves too hard | the client now waits, reuses the proof, changes sockets and fails over to `duckduckgo.com`; if it still fails, wait a minute, or set a **sticky** `HTTPS_PROXY` |
+| every call stalls for minutes then succeeds | the gate is being waited out, not hung | expected; `DUCK_DEBUG=1` shows each attempt, `DUCK_RETRY_BUDGET_S` caps it |
 | `400 ERR_BAD_REQUEST` on multi-turn | assistant turn sent as `content` string, or consecutive same-role turns | use `parts`, merge roles (already handled) |
 | `400` with `role:"system"` | upstream rejects system turns | fold into the first user turn |
 | `404 ERR_MODEL_RESTRICTED` | model advertised but gated | pick a model with `hasAccess: true` |
