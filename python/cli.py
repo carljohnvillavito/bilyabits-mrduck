@@ -403,16 +403,15 @@ environment:
         formatter_class=Formatter,
     )
 
-    request = c.add_argument_group("request")
-    request.add_argument("prompt", metavar="PROMPT", help="the prompt to send")
-    request.add_argument(
+    c.add_argument("prompt", metavar="PROMPT", help="the prompt to send")
+    c.add_argument(
         "-m",
         "--model",
         metavar="MODEL",
         default=os.environ.get("DUCK_MODEL", "gpt-5.4-mini"),
         help="model id, as listed by `duck models`",
     )
-    request.add_argument(
+    c.add_argument(
         "-s",
         "--system",
         metavar="TEXT",
@@ -420,48 +419,45 @@ environment:
         help="system instructions; folded into the first user turn because upstream rejects role:system",
     )
 
-    tools = c.add_argument_group("tools")
-    tools.add_argument("--web-search", action="store_true", help="enable the upstream web search tool")
-    tools.add_argument(
+    c.add_argument("--web-search", action="store_true", help="enable the upstream web search tool")
+    c.add_argument(
         "--image-generation", action="store_true", help="enable the upstream image generation tool"
     )
-    tools.add_argument(
+    c.add_argument(
         "--can-use-tools",
         action="store_true",
         help="set canUseTools in the request body; the tool headers work without it",
     )
 
-    output = c.add_argument_group("output")
-    output.add_argument(
+    c.add_argument(
         "--json",
         action="store_true",
         help="print one JSON document (model, message, images) instead of text",
     )
-    output.add_argument(
+    c.add_argument(
         "--stream",
         action="store_true",
         help="stream through the service at DUCK_API_URL, falling back to a direct stream when it is down",
     )
-    output.add_argument(
+    c.add_argument(
         "--out",
         metavar="DIR",
         default=".",
         help="directory for generated images",
     )
 
-    session = c.add_argument_group("sessions (need the service)")
-    session.add_argument(
+    c.add_argument(
         "--session-start",
         action="store_true",
         help="create a session on the service and print its id to stderr",
     )
-    session.add_argument(
+    c.add_argument(
         "--session-id",
         metavar="ID",
         type=str,
         help="continue an existing session by id",
     )
-    session.add_argument(
+    c.add_argument(
         "--conversation-id",
         metavar="ID",
         type=str,
