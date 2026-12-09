@@ -64,6 +64,15 @@ SSE_OK = [
 
 
 class GateTest(unittest.TestCase):
+    def setUp(self):
+        # The on-disk proof cache would let a previous run's proof satisfy the
+        # first mint and shift the event order this suite asserts.
+        self._cache = mock.patch.object(dc, "PROOF_CACHE", "/nonexistent/duck/proof.json")
+        self._cache.start()
+
+    def tearDown(self):
+        self._cache.stop()
+
     def make(self, script):
         events = []
         client = dc.DuckClient()

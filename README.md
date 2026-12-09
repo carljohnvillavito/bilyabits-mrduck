@@ -196,6 +196,8 @@ DUCK_API_URL=https://your-service.example DUCK_API_KEY=sk-... \
 | `DUCK_ALT_BASE` | `https://duckduckgo.com` | python client only: origin a gated attempt fails over to |
 | `DUCK_API_URL` | `http://localhost:3000` | python CLI only: service the `--stream`/session flags talk to |
 | `DUCK_API_KEY` | unset | python CLI only: `Authorization: Bearer` sent to that service |
+| `DUCK_PROOF_CACHE` | `~/.cache/duck-web-api/proof.json` | python client only: where the proof is cached between invocations |
+| `DUCK_NO_PROOF_CACHE` | unset | python client only: `1` disables reading and writing that cache |
 | `DUCK_RETRY_BUDGET_S` | `240` | python client only: wall-clock cap on gate waits before giving up |
 | `DUCK_CA_BUNDLE` | `$SSL_CERT_FILE` | python client only: CA file for egress proxies that intercept TLS |
 | `DUCK_DEBUG` | unset | `1` logs `[duck]` body size, attempt status, error type and override code to stderr |
@@ -639,12 +641,20 @@ Both clients share one policy: a gate is waited out before anything is re-solved
 | quota blocked | fail fast as `permanent` |
 
 Six attempts. The Python client also enforces a wall-clock budget
-(`DUCK_RETRY_BUDGET_S`, default 240 s) so a long block surfaces as one clear line
-instead of a five-minute hang, and reports each wait on stderr:
+(`DUCK_RETRY_BUDGET_S`, default 240 s) so a long block surfaces as one clear
+failure instead of a five-minute hang. A wait is normal on a shared IP, so the
+CLI narrates it only under `DUCK_DEBUG=1` and otherwise leaves the spinner to
+show progress:
 
 ```
+[duck] attempt 1 status=418 type=ERR_CHALLENGE override=d78d
 upstream challenge-gated (HTTP 418); retrying in 33s [4/6, 181s budget left]
 ```
+
+The proof cache is what keeps that rare: `duck_client` writes its current proof
+to `~/.cache/duck-web-api/proof.json` (mode 600) and the next CLI invocation
+reuses it while it is inside its TTL, so a shell session costs one handshake
+instead of one per command.
 
 Everything that reaches the wire is bounded: the retry loop cannot mint faster
 than once per 15 s, and every streamed response is kept alive with SSE comments
@@ -1136,15 +1146,18 @@ touching the network or the per-IP budget:
 ```bash
 cd server && node --test test/gate.test.js      # 6 tests
 cd python && python3 -m unittest test_retry -v  # 10 tests
-cd python && python3 -m unittest test_cli -v    # 6 tests
+cd python && python3 -m unittest test_cli -v    # 7 tests
+cd python && python3 -m unittest test_proof_cache -v  # 5 tests
 ```
 
 They pin the ordering that fixes the `418` failure mode: *wait → drop the pool →
 mint on a `418` / keep the proof on a `429` → post*, plus fail-fast on input
 errors. `test_cli.py` pins the CLI's routing instead: `--stream` through the
-service, the direct fallback when the service is down, the hard failure when a
-session needs a service that is not there, and that service errors surface
-instead of printing an empty answer.
+service, the silent direct fallback when the service is down, the hard failure
+when a session needs a service that is not there, and that service errors
+surface instead of printing an empty answer. `test_proof_cache.py` pins the
+cross-process proof reuse: a recent proof is used without a handshake, an
+expired one is not, and the cache file is written private and can be disabled.
 
 ### Vendor SDK proof
 

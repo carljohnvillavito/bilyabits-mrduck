@@ -136,6 +136,10 @@ def run(args: argparse.Namespace) -> int:
             saved.append(save_image(img, outdir, counter["n"]))
 
         def on_retry(msg):
+            # Gate waits are normal on a shared IP and the spinner already shows
+            # work in progress, so the narration is diagnostic: DUCK_DEBUG=1.
+            if os.environ.get("DUCK_DEBUG") != "1":
+                return
             # The spinner owns the same line on a TTY; clear it first so the
             # reason is readable, then let the spinner reclaim the line.
             if sys.stderr.isatty():

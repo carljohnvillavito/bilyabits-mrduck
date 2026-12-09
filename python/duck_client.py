@@ -27,6 +27,11 @@ import httpx
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = "https://duck.ai"
 ALT_BASE = "https://duckduckgo.com"
+# A proof lives ~3 minutes and is not bound to its process, so the CLI reuses
+# one across invocations instead of paying a handshake per command.
+PROOF_CACHE = os.path.expanduser(
+    os.environ.get("DUCK_PROOF_CACHE") or "~/.cache/duck-web-api/proof.json"
+)
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
@@ -175,6 +180,46 @@ class DuckClient:
         # proactive refreshes; a proof the server rejected is always re-minted.
         self._mint_floor = 15.0
         self._last_mint = 0.0
+        self._load_cached_proof()
+
+    def _load_cached_proof(self) -> None:
+        """Reuse a proof from a previous process.
+
+        The proof is time-bound, not connection-bound or process-bound
+        (measured), and minting is the call that attracts the gate. A CLI
+        invocation therefore costs a handshake at most once per TTL instead of
+        once per command.
+        """
+        if os.environ.get("DUCK_NO_PROOF_CACHE") == "1":
+            return
+        try:
+            with open(PROOF_CACHE, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            proof = cached.get("proof")
+            ts = float(cached.get("ts") or 0.0)
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(proof, str) or not proof:
+            return
+        if 0 <= time.time() - ts < self._proof_ttl:
+            self._proof = proof
+            self._proof_ts = ts
+            self.jsa = proof
+            debug(f"reused cached proof ({time.time() - ts:.0f}s old)")
+
+    def _save_cached_proof(self) -> None:
+        if os.environ.get("DUCK_NO_PROOF_CACHE") == "1":
+            return
+        try:
+            os.makedirs(os.path.dirname(PROOF_CACHE), mode=0o700, exist_ok=True)
+            tmp = PROOF_CACHE + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"proof": self._proof, "ts": self._proof_ts}, f)
+            os.replace(tmp, PROOF_CACHE)
+        except OSError:
+            # A cache that cannot be written is a slower client, not a broken one.
+            pass
 
     def _new_http(self):
         # Hosts behind a TLS-intercepting egress proxy need that proxy's CA; the
@@ -221,6 +266,7 @@ class DuckClient:
         self._proof = self.jsa
         self._proof_ts = time.time()
         self._last_mint = self._proof_ts
+        self._save_cached_proof()
         return self.jsa
 
     def usage(self) -> dict:
