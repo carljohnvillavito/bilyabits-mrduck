@@ -336,9 +336,15 @@ def single_dash_aliases(parser: argparse.ArgumentParser) -> dict:
     return {name[1:]: name for name in names}
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(show_examples: bool | None = None) -> argparse.ArgumentParser:
     """The full CLI surface. `-h` is the only manual this ships, so every flag
-    carries its description, its default, and what it needs to work."""
+    carries its description, its default, and what it needs to work.
+
+    The worked examples and environment table are long, so they are opt-in with
+    `-all`: a plain `-h` stays a readable list of flags.
+    """
+    if show_examples is None:
+        show_examples = any(a in ("-all", "--all") for a in sys.argv[1:])
 
     class Formatter(
         argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefaultsHelpFormatter
@@ -383,16 +389,27 @@ environment:
     parser = argparse.ArgumentParser(
         prog="duck",
         description="Duck.ai from the terminal: models, chat, tools, images, sessions.",
-        epilog=epilog,
+        epilog=epilog if show_examples else None,
         formatter_class=Formatter,
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="also print worked examples and the environment variables",
     )
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="{models,chat}")
 
-    sub.add_parser(
+    models = sub.add_parser(
         "models",
         help="list the models upstream advertises",
         description="Print every model with its provider, capability flags, and access tier.",
+        epilog=epilog if show_examples else None,
         formatter_class=Formatter,
+    )
+    models.add_argument(
+        "--all",
+        action="store_true",
+        help="also print worked examples and the environment variables",
     )
 
     c = sub.add_parser(
@@ -400,7 +417,13 @@ environment:
         help="send one prompt to a model",
         description="Send one prompt and print the answer. Streams by default; "
         "use --json for the whole document.",
+        epilog=epilog if show_examples else None,
         formatter_class=Formatter,
+    )
+    c.add_argument(
+        "--all",
+        action="store_true",
+        help="also print worked examples and the environment variables",
     )
 
     c.add_argument("prompt", metavar="PROMPT", help="the prompt to send")

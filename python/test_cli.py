@@ -184,6 +184,32 @@ class HelpTest(unittest.TestCase):
         model = next(a for a in chat._actions if "--model" in a.option_strings)
         self.assertEqual(model.default, "gpt-6-luna")
 
+    def help_text(self, parser, command):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                parser.parse_args(command)
+            except SystemExit:
+                pass
+        return buf.getvalue()
+
+    def test_plain_help_hides_the_examples(self):
+        text = self.help_text(cli.build_parser(show_examples=False), ["chat", "-h"])
+        self.assertIn("--web-search", text)
+        self.assertNotIn("examples:", text)
+        self.assertNotIn("environment:", text)
+
+    def test_all_shows_examples_and_environment(self):
+        text = self.help_text(cli.build_parser(show_examples=True), ["-h"])
+        self.assertIn("examples:", text)
+        self.assertIn("environment:", text)
+        self.assertIn("DUCK_PROOF_CACHE", text)
+
+    def test_all_is_available_on_every_subcommand(self):
+        for argv in (["--all", "-h"], ["chat", "--all", "-h"], ["models", "-all", "-h"]):
+            text = self.help_text(cli.build_parser(show_examples=True), argv)
+            self.assertIn("examples:", text, argv)
+
     def test_single_dash_long_options_are_aliased(self):
         aliases = cli.single_dash_aliases(cli.build_parser())
         for name in ("help", "web-search", "session-id", "image-generation", "out"):

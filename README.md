@@ -164,8 +164,9 @@ pip install -r requirements.txt
 python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 ```
 
-`duck -h` and `duck chat -h` document every flag, its default, the environment
-variables, and worked examples — the help text is the manual.
+`duck -h` and `duck chat -h` document every flag and its default. `-all` adds
+the worked examples and the environment table, which keeps a plain `-h` to one
+readable screen.
 
 `--stream` streams through the service at `DUCK_API_URL` (default
 `http://localhost:3000`) whether or not a session is used. If that service is
