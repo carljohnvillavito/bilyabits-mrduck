@@ -270,10 +270,13 @@ def run(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     return 1
-                print(
-                    f"note: {API_URL} is not running ({e}); streaming straight from duck.ai",
-                    file=sys.stderr,
-                )
+                # No service is the normal case for a phone or a fresh clone, so
+                # the fallback is silent; DUCK_DEBUG=1 is what shows the reason.
+                if os.environ.get("DUCK_DEBUG") == "1":
+                    print(
+                        f"[duck] {API_URL} unreachable ({e}); using the direct stream",
+                        file=sys.stderr,
+                    )
 
         # Direct duck.ai call: no session state, same streamed output.
         if args.json:

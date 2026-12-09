@@ -166,7 +166,9 @@ python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 
 `--stream` streams through the service at `DUCK_API_URL` (default
 `http://localhost:3000`) whether or not a session is used. If that service is
-not running, the CLI says so on stderr and streams straight from duck.ai instead.
+not running, the CLI falls back to a direct duck.ai stream — silently, because
+that is the normal case for a phone or a fresh clone. `DUCK_DEBUG=1` prints the
+one line explaining the fallback.
 `--session-id` / `--session-start` are different: the service owns the session
 store, so those require it and fail loudly when it is unreachable.
 

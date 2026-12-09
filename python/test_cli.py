@@ -94,9 +94,20 @@ class RoutingTest(unittest.TestCase):
             code, out, err = self.run_cli(args(stream=True, web_search=True))
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), "ok")
-        self.assertIn("streaming straight from duck.ai", err)
+        # A missing service is normal, not an error: no noise on stderr.
+        self.assertEqual(err, "")
         # The fallback is still the real request, options intact.
         self.assertIs(FakeDuck.last.options.get("webSearch"), True)
+
+    def test_fallback_reason_appears_only_in_debug(self):
+        boom = mock.Mock(side_effect=httpx.ConnectError("Connection refused"))
+        with mock.patch.object(httpx, "stream", boom), \
+             mock.patch.dict("os.environ", {"DUCK_DEBUG": "1"}):
+            code, out, err = self.run_cli(args(stream=True))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "ok")
+        self.assertIn("unreachable", err)
+        self.assertIn("direct stream", err)
 
     def test_session_needs_the_service(self):
         boom = mock.Mock(side_effect=httpx.ConnectError("Connection refused"))
@@ -105,6 +116,7 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn("session s1 needs the local service", err)
+        self.assertNotIn("unreachable", err)
 
     def test_stream_travels_through_the_service_when_up(self):
         lines = [
