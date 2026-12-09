@@ -199,6 +199,11 @@ class HelpTest(unittest.TestCase):
         self.assertNotIn("examples:", text)
         self.assertNotIn("environment:", text)
 
+    def test_the_expand_switch_is_not_listed_as_a_flag(self):
+        for argv in (["-h"], ["chat", "-h"], ["models", "-h"]):
+            text = self.help_text(cli.build_parser(show_examples=False), argv)
+            self.assertNotIn("--all", text, argv)
+
     def test_all_shows_examples_and_environment(self):
         text = self.help_text(cli.build_parser(show_examples=True), ["-h"])
         self.assertIn("examples:", text)

@@ -344,7 +344,7 @@ def build_parser(show_examples: bool | None = None) -> argparse.ArgumentParser:
     `-all`: a plain `-h` stays a readable list of flags.
     """
     if show_examples is None:
-        show_examples = any(a in ("-all", "--all") for a in sys.argv[1:])
+        show_examples = any(a in ("-a", "-all", "--all") for a in sys.argv[1:])
 
     class Formatter(
         argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefaultsHelpFormatter
@@ -393,9 +393,12 @@ environment:
         formatter_class=Formatter,
     )
     parser.add_argument(
+        "-a",
         "--all",
         action="store_true",
-        help="also print worked examples and the environment variables",
+        # Hidden: it is a view switch for the help output, not a chat option.
+        # Documented in the README, kept out of the flag list it expands.
+        help=argparse.SUPPRESS,
     )
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="{models,chat}")
 
@@ -406,11 +409,7 @@ environment:
         epilog=epilog if show_examples else None,
         formatter_class=Formatter,
     )
-    models.add_argument(
-        "--all",
-        action="store_true",
-        help="also print worked examples and the environment variables",
-    )
+    models.add_argument("-a", "--all", action="store_true", help=argparse.SUPPRESS)
 
     c = sub.add_parser(
         "chat",
@@ -420,11 +419,7 @@ environment:
         epilog=epilog if show_examples else None,
         formatter_class=Formatter,
     )
-    c.add_argument(
-        "--all",
-        action="store_true",
-        help="also print worked examples and the environment variables",
-    )
+    c.add_argument("-a", "--all", action="store_true", help=argparse.SUPPRESS)
 
     c.add_argument("prompt", metavar="PROMPT", help="the prompt to send")
     c.add_argument(
