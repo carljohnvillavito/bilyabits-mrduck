@@ -159,5 +159,36 @@ class RoutingTest(unittest.TestCase):
         stream.assert_not_called()
 
 
+class HelpTest(unittest.TestCase):
+    """`-h` is the only manual, so every flag must actually say something."""
+
+    def walk(self, parser):
+        stack = [parser]
+        while stack:
+            current = stack.pop()
+            for action in current._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    stack.extend(action.choices.values())
+                    continue
+                yield current, action
+
+    def test_every_argument_is_documented(self):
+        for _, action in self.walk(cli.build_parser()):
+            label = action.option_strings[0] if action.option_strings else action.dest
+            self.assertTrue((action.help or "").strip(), f"{label} has no help text")
+
+    def test_model_default_follows_the_environment(self):
+        with mock.patch.dict("os.environ", {"DUCK_MODEL": "gpt-6-luna"}):
+            parser = cli.build_parser()
+        chat = parser._subparsers._group_actions[0].choices["chat"]
+        model = next(a for a in chat._actions if "--model" in a.option_strings)
+        self.assertEqual(model.default, "gpt-6-luna")
+
+    def test_single_dash_long_options_are_aliased(self):
+        aliases = cli.single_dash_aliases(cli.build_parser())
+        for name in ("help", "web-search", "session-id", "image-generation", "out"):
+            self.assertEqual(aliases.get(f"-{name}"), f"--{name}")
+
+
 if __name__ == "__main__":
     unittest.main()

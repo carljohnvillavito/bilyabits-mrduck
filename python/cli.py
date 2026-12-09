@@ -336,27 +336,143 @@ def single_dash_aliases(parser: argparse.ArgumentParser) -> dict:
     return {name[1:]: name for name in names}
 
 
+def build_parser() -> argparse.ArgumentParser:
+    """The full CLI surface. `-h` is the only manual this ships, so every flag
+    carries its description, its default, and what it needs to work."""
+
+    class Formatter(
+        argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefaultsHelpFormatter
+    ):
+        """Show defaults only where they carry information.
+
+        `(default: False)` on every flag is noise, and a `None` default says
+        nothing the description does not; real values (model, out dir) stay.
+        """
+
+        def _get_help_string(self, action):
+            text = action.help or ""
+            boolean = isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction))
+            if boolean or action.default is None or action.default is argparse.SUPPRESS:
+                return text
+            return super()._get_help_string(action)
+
+    epilog = """\
+examples:
+  duck models
+  duck chat "explain the TCP handshake in 3 lines"
+  duck chat "summarise today's F1 news" --web-search --stream
+  duck chat "draw a rubber duck in sunglasses" --image-generation --out ~/pics
+  duck chat "hi" --session-start                  # prints a session id to stderr
+  duck chat "and then?" --session-id <id>         # continues it, memory included
+  duck chat "say ok" --json                       # one JSON document, no text
+
+environment:
+  DUCK_MODEL             default model when -m is omitted
+  DUCK_BASE              upstream origin (default https://duck.ai)
+  DUCK_ALT_BASE          origin to fail over to on a gate (default https://duckduckgo.com)
+  DUCK_RETRY_BUDGET_S    wall-clock cap on gate waits (default 240)
+  DUCK_PROOF_CACHE       proof cache path (default ~/.cache/duck-web-api/proof.json)
+  DUCK_NO_PROOF_CACHE    1 disables the proof cache
+  DUCK_CA_BUNDLE         CA file for a TLS-intercepting proxy
+  DUCK_DEBUG             1 narrates attempts, gates, and the server fallback
+  DUCK_API_URL           service used by --stream and sessions (default http://localhost:3000)
+  DUCK_API_KEY           bearer token sent to that service
+  HTTPS_PROXY            egress proxy, http:// or socks5://; must be sticky
+"""
+
+    parser = argparse.ArgumentParser(
+        prog="duck",
+        description="Duck.ai from the terminal: models, chat, tools, images, sessions.",
+        epilog=epilog,
+        formatter_class=Formatter,
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True, metavar="{models,chat}")
+
+    sub.add_parser(
+        "models",
+        help="list the models upstream advertises",
+        description="Print every model with its provider, capability flags, and access tier.",
+        formatter_class=Formatter,
+    )
+
+    c = sub.add_parser(
+        "chat",
+        help="send one prompt to a model",
+        description="Send one prompt and print the answer. Streams by default; "
+        "use --json for the whole document.",
+        formatter_class=Formatter,
+    )
+
+    request = c.add_argument_group("request")
+    request.add_argument("prompt", metavar="PROMPT", help="the prompt to send")
+    request.add_argument(
+        "-m",
+        "--model",
+        metavar="MODEL",
+        default=os.environ.get("DUCK_MODEL", "gpt-5.4-mini"),
+        help="model id, as listed by `duck models`",
+    )
+    request.add_argument(
+        "-s",
+        "--system",
+        metavar="TEXT",
+        default=None,
+        help="system instructions; folded into the first user turn because upstream rejects role:system",
+    )
+
+    tools = c.add_argument_group("tools")
+    tools.add_argument("--web-search", action="store_true", help="enable the upstream web search tool")
+    tools.add_argument(
+        "--image-generation", action="store_true", help="enable the upstream image generation tool"
+    )
+    tools.add_argument(
+        "--can-use-tools",
+        action="store_true",
+        help="set canUseTools in the request body; the tool headers work without it",
+    )
+
+    output = c.add_argument_group("output")
+    output.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON document (model, message, images) instead of text",
+    )
+    output.add_argument(
+        "--stream",
+        action="store_true",
+        help="stream through the service at DUCK_API_URL, falling back to a direct stream when it is down",
+    )
+    output.add_argument(
+        "--out",
+        metavar="DIR",
+        default=".",
+        help="directory for generated images",
+    )
+
+    session = c.add_argument_group("sessions (need the service)")
+    session.add_argument(
+        "--session-start",
+        action="store_true",
+        help="create a session on the service and print its id to stderr",
+    )
+    session.add_argument(
+        "--session-id",
+        metavar="ID",
+        type=str,
+        help="continue an existing session by id",
+    )
+    session.add_argument(
+        "--conversation-id",
+        metavar="ID",
+        type=str,
+        help="tag the call with a conversation id; history is resent, not stored upstream",
+    )
+
+    return parser
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(prog="duck", description="Duck.ai scraper CLI")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    sub.add_parser("models", help="list available duck.ai models")
-
-    c = sub.add_parser("chat", help="send a prompt")
-    c.add_argument("prompt")
-    c.add_argument("-m", "--model", default="gpt-5.4-mini")
-    c.add_argument("-s", "--system", default=None)
-    c.add_argument("--json", action="store_true", help="buffer and print JSON")
-    c.add_argument("--stream", action="store_true",
-                   help="stream through the local server; falls back to a direct stream when it is not running")
-    c.add_argument("--session-start", action="store_true", help="create new session on localhost:3000")
-    c.add_argument("--session-id", type=str, help="session ID from /v1/sessions")
-    c.add_argument("--conversation-id", type=str, help="conversation ID for memory")
-    c.add_argument("--web-search", action="store_true", help="enable web search tool")
-    c.add_argument("--image-generation", action="store_true", help="enable image generation tool")
-    c.add_argument("--can-use-tools", action="store_true", help="allow tool usage")
-    c.add_argument("--out", default=".", help="directory to save generated images (default: .)")
-
+    p = build_parser()
     aliases = single_dash_aliases(p)
     argv = [aliases.get(a, a) if not a.startswith("--") else a for a in sys.argv[1:]]
     args = p.parse_args(argv)
