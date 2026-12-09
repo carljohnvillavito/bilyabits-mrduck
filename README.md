@@ -164,6 +164,22 @@ pip install -r requirements.txt
 python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 ```
 
+`--stream` streams through the service at `DUCK_API_URL` (default
+`http://localhost:3000`) whether or not a session is used. If that service is
+not running, the CLI says so on stderr and streams straight from duck.ai instead.
+`--session-id` / `--session-start` are different: the service owns the session
+store, so those require it and fail loudly when it is unreachable.
+
+```bash
+# stateful session through the service, then a follow-up that remembers it
+SID=$(python3 cli.py chat "hi" --session-start --stream |& sed -n 's/^session: //p')
+python3 cli.py chat "and now in one word?" --session-id "$SID" --stream
+
+# against the deployed service, which expects the API key
+DUCK_API_URL=https://your-service.example DUCK_API_KEY=sk-... \
+  python3 cli.py chat "say ok" --stream
+```
+
 ---
 
 ## Configuration
@@ -175,7 +191,9 @@ python3 cli.py chat "explain TCP handshake in 3 lines" -m gpt-5.4-mini --stream
 | `RATE_LIMIT_PER_MIN` | `60` | in-process fixed-window limit per `sessionId` (native) or client IP |
 | `TRUST_PROXY` | unset | set `1` behind a reverse proxy so `req.ip` is the real client |
 | `DUCK_BASE` | `https://duck.ai` | upstream origin; `https://duckduckgo.com` serves the same `/duckchat/v1` surface |
-| `DUCK_ALT_BASE` | `https://duckduckgo.com` | python client only: origin to fail over to after three consecutive gates |
+| `DUCK_ALT_BASE` | `https://duckduckgo.com` | python client only: origin a gated attempt fails over to |
+| `DUCK_API_URL` | `http://localhost:3000` | python CLI only: service the `--stream`/session flags talk to |
+| `DUCK_API_KEY` | unset | python CLI only: `Authorization: Bearer` sent to that service |
 | `DUCK_RETRY_BUDGET_S` | `240` | python client only: wall-clock cap on gate waits before giving up |
 | `DUCK_CA_BUNDLE` | `$SSL_CERT_FILE` | python client only: CA file for egress proxies that intercept TLS |
 | `DUCK_DEBUG` | unset | `1` logs `[duck]` body size, attempt status, error type and override code to stderr |
@@ -1116,11 +1134,15 @@ touching the network or the per-IP budget:
 ```bash
 cd server && node --test test/gate.test.js      # 6 tests
 cd python && python3 -m unittest test_retry -v  # 10 tests
+cd python && python3 -m unittest test_cli -v    # 6 tests
 ```
 
 They pin the ordering that fixes the `418` failure mode: *wait → drop the pool →
 mint on a `418` / keep the proof on a `429` → post*, plus fail-fast on input
-errors.
+errors. `test_cli.py` pins the CLI's routing instead: `--stream` through the
+service, the direct fallback when the service is down, the hard failure when a
+session needs a service that is not there, and that service errors surface
+instead of printing an empty answer.
 
 ### Vendor SDK proof
 

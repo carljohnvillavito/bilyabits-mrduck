@@ -85,6 +85,15 @@ def stream_to_stdout(chunks, spinner):
     sys.stdout.flush()
 
 
+def server_headers() -> dict:
+    """Auth header for the local service, when it is configured with a key."""
+    return {"Authorization": f"Bearer {API_TOKEN}"} if API_TOKEN else {}
+
+
+class ServerUnreachable(RuntimeError):
+    """The local service could not be reached at all, so nothing was printed."""
+
+
 def run(args: argparse.Namespace) -> int:
     client = DuckClient()
     spinner = Spinner()
@@ -102,7 +111,9 @@ def run(args: argparse.Namespace) -> int:
             session_id = args.session_id
         elif args.session_start:
             import httpx
-            r = httpx.post(f"{API_URL}/v1/sessions", json={}, timeout=30)
+            r = httpx.post(
+                f"{API_URL}/v1/sessions", json={}, timeout=30, headers=server_headers()
+            )
             if r.status_code == 201:
                 session_id = r.json().get("sessionId")
                 print(f"session: {session_id}", file=sys.stderr)
@@ -140,25 +151,38 @@ def run(args: argparse.Namespace) -> int:
             "onRetry": on_retry,
         }
 
-        # Use local server endpoint if session provided
-        if session_id:
+        # The local service is the only thing that understands sessions, and
+        # `--stream` asks for its SSE transport. Without it the CLI talks to
+        # duck.ai itself, which always streams anyway — so both invocations
+        # stream, one through the service and one directly.
+        via_server = bool(session_id) or args.stream
+        server_body = {
+            "model": args.model,
+            "messages": messages,
+            "sessionId": session_id,
+            "stream": args.stream,
+            "conversationId": args.conversation_id,
+            "webSearch": args.web_search,
+            "imageGeneration": args.image_generation,
+            "canUseTools": args.can_use_tools,
+        }
+
+        def call_server() -> None:
+            """Run the request through the local service; raise if it is down."""
             import httpx
 
-            body = {
-                "model": args.model,
-                "messages": messages,
-                "sessionId": session_id,
-                "stream": args.stream,
-                "conversationId": args.conversation_id,
-                "webSearch": args.web_search,
-                "imageGeneration": args.image_generation,
-                "canUseTools": args.can_use_tools,
-            }
+            headers = server_headers()
 
             if args.json:
                 start_spinner()
-                r = httpx.post(f"{API_URL}/v1/chat", json=body, timeout=240)
-                stop_spinner()
+                try:
+                    r = httpx.post(
+                        f"{API_URL}/v1/chat", json=server_body, timeout=240, headers=headers
+                    )
+                except httpx.TransportError as e:
+                    raise ServerUnreachable(str(e)) from e
+                finally:
+                    stop_spinner()
                 data = r.json()
                 # Save inline images, then strip base64 to keep output readable
                 for i, im in enumerate(data.get("images", []) or []):
@@ -166,69 +190,108 @@ def run(args: argparse.Namespace) -> int:
                     im.pop("b64", None)
                     im.pop("dataUrl", None)
                 print(json.dumps(data, indent=2))
-            else:
-                if args.stream:
-                    start_spinner()
-                    with httpx.stream("POST", f"{API_URL}/v1/chat", json=body, timeout=240) as r:
-                        for line in r.iter_lines():
-                            if line.startswith("data:"):
-                                data = line[5:].strip()
-                                if data == "[DONE]":
-                                    break
-                                try:
-                                    ev = json.loads(data)
-                                except json.JSONDecodeError:
-                                    continue
-                                if "delta" in ev:
-                                    stop_spinner()
-                                    sys.stdout.write(ev["delta"])
-                                    sys.stdout.flush()
-                                elif "error" in ev:
-                                    stop_spinner()
-                                    print(f"duck error: {ev['error']}", file=sys.stderr)
-                                elif "image" in ev:
-                                    im = ev["image"]
-                                    url = im.get("dataUrl", "")
-                                    if url.startswith("data:"):
-                                        b64 = url.split(",", 1)[1]
-                                        counter["n"] += 1
-                                        save_image({"b64": b64, "mime": im.get("mime", "image/jpeg")}, outdir, counter["n"])
-                    stop_spinner()
-                    print()
-                else:
-                    # Non-stream: the server answers with one JSON document.
-                    start_spinner()
-                    r = httpx.post(f"{API_URL}/v1/chat", json=body, timeout=240)
-                    stop_spinner()
-                    data = r.json()
-                    if "error" in data:
-                        msg = (data.get("error") or {}).get("message", "request failed")
-                        print(f"duck error: {msg}", file=sys.stderr)
-                        return 1
-                    for im in data.get("images", []) or []:
-                        counter["n"] += 1
-                        save_image(im, outdir, counter["n"])
-                    sys.stdout.write((data.get("message") or {}).get("content", ""))
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-        else:
-            # Direct duck.ai call
-            if args.json:
-                images: list[dict] = []
-                chat_options["onImage"] = lambda im: (images.append(im), on_image(im))
+                return
+
+            if not args.stream:
                 start_spinner()
-                text = client.chat(args.model, messages, options=chat_options)
+                try:
+                    r = httpx.post(
+                        f"{API_URL}/v1/chat", json=server_body, timeout=240, headers=headers
+                    )
+                except httpx.TransportError as e:
+                    raise ServerUnreachable(str(e)) from e
+                finally:
+                    stop_spinner()
+                data = r.json()
+                if "error" in data:
+                    raise DuckError((data.get("error") or {}).get("message", "request failed"), permanent=True)
+                for im in data.get("images", []) or []:
+                    counter["n"] += 1
+                    save_image(im, outdir, counter["n"])
+                sys.stdout.write((data.get("message") or {}).get("content", ""))
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                return
+
+            printed = False
+            start_spinner()
+            try:
+                with httpx.stream(
+                    "POST", f"{API_URL}/v1/chat", json=server_body, timeout=240, headers=headers
+                ) as r:
+                    for line in r.iter_lines():
+                        # Keepalive frames are SSE comments, not payload.
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if "delta" in ev:
+                            if not printed:
+                                stop_spinner()
+                                printed = True
+                            sys.stdout.write(ev["delta"])
+                            sys.stdout.flush()
+                        elif "error" in ev:
+                            stop_spinner()
+                            raise DuckError(str(ev["error"]))
+                        elif "image" in ev:
+                            im = ev["image"]
+                            url = im.get("dataUrl", "")
+                            if url.startswith("data:"):
+                                counter["n"] += 1
+                                save_image(
+                                    {"b64": url.split(",", 1)[1], "mime": im.get("mime", "image/jpeg")},
+                                    outdir,
+                                    counter["n"],
+                                )
+            except httpx.TransportError as e:
+                # Failing to reach the service is recoverable; dying mid-stream
+                # after output started is not — retrying there would duplicate it.
+                if not printed:
+                    raise ServerUnreachable(str(e)) from e
+                raise
+            finally:
                 stop_spinner()
-                print(json.dumps({
-                    "model": args.model,
-                    "message": text,
-                    "images": [{"mime": im["mime"], "b64_len": len(im["b64"])} for im in images],
-                }, indent=2))
-            else:
-                start_spinner()
-                stream_to_stdout(
-                    client.stream(args.model, messages, options=chat_options), spinner
+            print()
+
+        if via_server:
+            try:
+                call_server()
+                return 0
+            except ServerUnreachable as e:
+                if session_id:
+                    print(
+                        f"duck error: session {session_id} needs the local service at {API_URL} ({e})",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(
+                    f"note: {API_URL} is not running ({e}); streaming straight from duck.ai",
+                    file=sys.stderr,
                 )
+
+        # Direct duck.ai call: no session state, same streamed output.
+        if args.json:
+            images: list[dict] = []
+            chat_options["onImage"] = lambda im: (images.append(im), on_image(im))
+            start_spinner()
+            text = client.chat(args.model, messages, options=chat_options)
+            stop_spinner()
+            print(json.dumps({
+                "model": args.model,
+                "message": text,
+                "images": [{"mime": im["mime"], "b64_len": len(im["b64"])} for im in images],
+            }, indent=2))
+        else:
+            start_spinner()
+            stream_to_stdout(
+                client.stream(args.model, messages, options=chat_options), spinner
+            )
 
         return 0
     except DuckError as e:
@@ -243,7 +306,9 @@ def run(args: argparse.Namespace) -> int:
         client.close()
 
 
-API_URL = "http://localhost:3000"
+# Overridable so the same command works against the deployed service.
+API_URL = os.environ.get("DUCK_API_URL", "http://localhost:3000").rstrip("/")
+API_TOKEN = os.environ.get("DUCK_API_KEY", "")
 
 def single_dash_aliases(parser: argparse.ArgumentParser) -> dict:
     """Map `-long-name` to `--long-name`.
@@ -275,7 +340,8 @@ def main() -> None:
     c.add_argument("-m", "--model", default="gpt-5.4-mini")
     c.add_argument("-s", "--system", default=None)
     c.add_argument("--json", action="store_true", help="buffer and print JSON")
-    c.add_argument("--stream", action="store_true", help="stream text response via local server")
+    c.add_argument("--stream", action="store_true",
+                   help="stream through the local server; falls back to a direct stream when it is not running")
     c.add_argument("--session-start", action="store_true", help="create new session on localhost:3000")
     c.add_argument("--session-id", type=str, help="session ID from /v1/sessions")
     c.add_argument("--conversation-id", type=str, help="conversation ID for memory")
