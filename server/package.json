@@ -8,7 +8,9 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "test:agents": "node test/agents.test.js",
-    "test:sdk": "node test/sdk-proof.mjs"
+    "test:sdk": "node test/sdk-proof.mjs",
+    "test:uptime": "node --test test/uptime.test.js",
+    "test:gate": "node --test test/gate.test.js"
   },
   "engines": {
     "node": ">=18"

@@ -1013,11 +1013,23 @@ measured dead on both accounts this repo has lived on (the workflow reports
 seconds). The dispatch token is a `gh auth token` with `workflow` scope, stored in
 `/etc/duck-api.env` at mode 600; re-run `gh auth token` if it is ever revoked.
 
-If you would rather not use Actions at all, the same reset is exposed as an
-endpoint: `POST /uptime/cycle` on any instance of this service does read → suspend →
-wait → start → verify, and takes `{machine, ibKey}` in the body so the host needs no
-configuration. Point `REMOTE_CYCLER` at it and the watchdog uses that instead of
-GitHub.
+The same reset is exposed on demand:
+
+```
+POST /uptime/cycle            dispatch the workflow, return 202 immediately
+POST /uptime/cycle {"dryRun": true}   same dispatch, runner checks secrets only
+```
+
+With `GH_REPO` + `GH_TOKEN` set, the endpoint dispatches the runner and returns
+`202 {"dispatched": true, ...}`; the runner owns the suspend → start. It will
+**not** cycle its own machine: a self-suspend answers the request that asked for
+it, so the process is gone before it can send the start. Measured, not theorised —
+the old version returned `502` to the caller, the public URL answered `503` twelve
+times in a row, and only a manual `POST /start` recovered it.
+
+For a caller on a *different* host, pass `{machine, ibKey}` (or configure
+`INSTABOX_MACHINE` / `INSTABOX_API_KEY`) and the endpoint does read → suspend →
+wait → start → verify directly, refusing when the target is itself.
 
 One correction worth keeping: **a pure HTTP pinger is worse than nothing.** Pings
 count as use, so a pinger keeps the run alive and pushes it toward the cap without
@@ -1155,12 +1167,19 @@ touching the network or the per-IP budget:
 
 ```bash
 cd server && node --test test/gate.test.js      # 6 tests
+cd server && node --test test/uptime.test.js    # 6 tests
 cd python && python3 -m unittest test_retry -v  # 10 tests
 cd python && python3 -m unittest test_cli -v    # 7 tests
 cd python && python3 -m unittest test_proof_cache -v  # 5 tests
 ```
 
-They pin the ordering that fixes the `418` failure mode: *wait → drop the pool →
+`test/uptime.test.js` pins the run-reset endpoint: it dispatches a workflow rather
+than suspending the machine it runs on, refuses a self-cycle with `409`, reports a
+refused dispatch instead of swallowing it, and only does read → suspend → start
+when the target is a different machine.
+
+`test_retry.py` and `test/gate.test.js` pin the ordering that fixes the `418`
+failure mode: *wait → drop the pool →
 mint on a `418` / keep the proof on a `429` → post*, plus fail-fast on input
 errors. `test_cli.py` pins the CLI's routing instead: `--stream` through the
 service, the silent direct fallback when the service is down, the hard failure

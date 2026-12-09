@@ -150,23 +150,97 @@ function createApp({ client: injectedClient } = {}) {
     res.json(out);
   });
 
-  // Remote run-reset. A free-plan machine cannot reset its own run: there is no
-  // /v1/machines/{id}/restart (it answers 404 — the CLI's `restart` is stop+start
-  // client-side), POST /start on a running machine leaves runStartedAt alone, and
-  // a manual suspend is not undone by wake. So the machine asks a host that is not
-  // the machine to do suspend -> start for it, a few minutes before the cap.
+  // Run reset, on demand. A free-plan machine cannot reset its own run: there is
+  // no /v1/machines/{id}/restart (it answers 404 — the CLI's `restart` is
+  // stop+start client-side), POST /start on a running machine leaves runStartedAt
+  // alone, and a manual suspend is not undone by wake. So somebody off-box has to
+  // do suspend -> start.
   //
-  //   POST /uptime/cycle  { "machine": "m_...", "ibKey": "ibk_..." }
+  //   POST /uptime/cycle
+  //   POST /uptime/cycle { "dryRun": true }
   //
-  // Both fields are optional when INSTABOX_MACHINE / INSTABOX_API_KEY are set on
-  // this host; passing the key in the body means the host needs no configuration,
-  // which is the difference between "works on any free host" and "needs a
-  // dashboard visit". The endpoint is behind the same API key gate as /v1.
+  // The machine must not do this to itself: a suspend answers the request that
+  // asked for it, so the process is gone before it can send the start and the box
+  // stays down until a human wakes it. That is not a hypothesis — it was measured
+  // here (502 to the caller, twelve 503s on the public URL, recovered only by a
+  // manual start). The proven path is a GitHub runner, so this endpoint dispatches
+  // the workflow and returns immediately; the runner owns the suspend/start.
+  //
+  // Direct suspend/start is still available for a caller on a *different* host
+  // that configured the machine and key, which is what `machine`/`ibKey` are for.
   app.post("/uptime/cycle", async (req, res) => {
-    const machine = String(req.body?.machine || process.env.INSTABOX_MACHINE || "");
+    const dryRun = Boolean(req.body?.dryRun);
+    const repo = String(req.body?.repo || process.env.GH_REPO || "");
+    const token = String(req.body?.ghToken || process.env.GH_TOKEN || "");
+    const workflow = String(req.body?.workflow || process.env.GH_WORKFLOW || "uptime.yml");
+    const ref = String(req.body?.ref || process.env.GH_REF || "main");
+
+    if (repo && token) {
+      try {
+        const r = await fetch(
+          `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              Accept: "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "User-Agent": "bilyabits-mrduck",
+            },
+            body: JSON.stringify({ ref, inputs: dryRun ? { dry_run: true } : {} }),
+            signal: AbortSignal.timeout(20_000),
+          }
+        );
+        if (r.status >= 300) {
+          const detail = await r.text().catch(() => "");
+          return res.status(502).json({
+            dispatched: false,
+            reason: "dispatch refused",
+            status: r.status,
+            detail: detail.slice(0, 300),
+            repo,
+            workflow,
+          });
+        }
+        // 204 is the success answer; there is no run id in it. The caller polls
+        // /v1/machines and the public URL, which is what the runner is measured on.
+        return res.status(202).json({
+          dispatched: true,
+          dryRun,
+          repo,
+          workflow,
+          ref,
+          note: "the runner performs suspend -> start; poll the public URL",
+        });
+      } catch (err) {
+        return res.status(502).json({ dispatched: false, reason: "dispatch error", error: err.message });
+      }
+    }
+
+    // No runner configured: fall back to doing it directly, but never on this host.
+    const machine = String(
+      req.body?.machine || process.env.INSTABOX_MACHINE || process.env.IB_MACHINE || ""
+    );
     const ibKey = String(req.body?.ibKey || process.env.INSTABOX_API_KEY || "");
+    const self = String(process.env.IB_MACHINE || process.env.INSTABOX_MACHINE || "");
     if (!machine || !ibKey) {
-      return res.status(400).json({ error: { message: "machine and ibKey are required" } });
+      return res.status(400).json({
+        error: {
+          message:
+            "no runner configured: set GH_REPO + GH_TOKEN (dispatches a workflow), " +
+            "or pass machine + ibKey to suspend/start from a different host",
+        },
+      });
+    }
+    if (machine === self) {
+      return res.status(409).json({
+        error: {
+          message:
+            "this is the machine being cycled: a self-suspend kills the request before " +
+            "the start can be sent. Configure GH_REPO + GH_TOKEN, or call this from another host",
+        },
+        machine,
+      });
     }
 
     const api = async (path, method = "GET") => {
@@ -207,6 +281,17 @@ function createApp({ client: injectedClient } = {}) {
         // A cooldown refuses every wake, so cycling now would only fail. Report it
         // instead; the caller retries after cooldownUntil.
         return res.status(409).json({ cycled: false, reason: "cooldown", cooldownUntil: b.cooldownUntil });
+      }
+      if (dryRun) {
+        return res.json({
+          cycled: false,
+          dryRun: true,
+          state: b.state ?? null,
+          runStartedAt: b.runStartedAt ?? null,
+          maxRunMinutes: b.maxRunMinutes ?? null,
+          cooldownUntil: b.cooldownUntil ?? null,
+          ms: Date.now() - t0,
+        });
       }
 
       const sus = await api(`/v1/machines/${machine}/suspend`, "POST");
