@@ -52,10 +52,12 @@ INPUT_ERRORS = {
     "ERR_CONVERSATION_LIMIT",
 }
 
-# 418 ERR_CHALLENGE and 429 ERR_RATE_LIMIT are both *gates*, not proof expiry.
-# Re-handshaking the instant one lands is what turns a 20-second cooldown into a
-# multi-minute block: the gate is opened by waiting, not by solving again.
-GATE_BASE_WAIT = {418: 8.0, 429: 12.0}
+# 418 ERR_CHALLENGE and 429 ERR_RATE_LIMIT are different gates. Measured: after
+# a 418, *replaying the same proof never works* (0/8 across origins and sockets)
+# while a fresh mint does often enough to converge, so 418 is answered with a new
+# challenge and a short pause. A 429 is a real throttle — the proof is still good
+# there, so the wait is long and no handshake is spent.
+GATE_BASE_WAIT = {418: 4.0, 429: 12.0}
 
 
 class DuckError(RuntimeError):
@@ -168,9 +170,9 @@ class DuckClient:
         self._proof = None
         self._proof_ts = 0.0
         self._proof_ttl = 180.0
-        # Minting a challenge is the expensive, gate-attracting operation:
-        # reuse the cached proof between calls and never mint faster than the
-        # floor, which is what stops a retry loop from extending its own block.
+        # The proof is cached for a window so a conversation costs one handshake
+        # instead of three requests per message. The floor is only a guard for
+        # proactive refreshes; a proof the server rejected is always re-minted.
         self._mint_floor = 15.0
         self._last_mint = 0.0
 
@@ -188,13 +190,13 @@ class DuckClient:
     def _reset(self, keep_proof: bool = False) -> None:
         """Drop the connection pool.
 
-        The gate is enforced per connection + per IP: replaying a fresh proof
-        down sockets the server already marked keeps it marked. New sockets are
-        the only thing that clears the per-connection half of that.
+        The gate is enforced per connection + per IP: replaying any proof down
+        sockets the server already marked keeps them marked. New sockets are the
+        only thing that clears the per-connection half of that.
 
-        `keep_proof` reuses the current proof on the new sockets. Handing the
-        same proof to a different edge is free; minting another challenge is the
-        operation the gate actually punishes, so it is the last thing tried.
+        `keep_proof` reuses the current proof on the new sockets, which is right
+        for a `429` (a throttle leaves the proof valid) and wrong for a `418`
+        (the server rejected that proof; replaying it measured 0 successes).
         """
         try:
             self.http.close()
@@ -208,8 +210,10 @@ class DuckClient:
     def _get_proof(self, force: bool = False) -> str:
         now = time.time()
         age = now - self._proof_ts
-        # `force` means "the server rejected this proof", not "mint at any cost":
-        # a proof younger than the mint floor is reused on new sockets first.
+        # `force` means "the server rejected this proof". A stale-but-young
+        # proof is not worth replaying on a 418 (measured: never accepted), so
+        # the callers clear it before forcing; this floor only gates proactive
+        # refresh from a caller that still holds a live proof.
         if self._proof and age < self._proof_ttl and (not force or age < self._mint_floor):
             return self._proof
         self.bootstrap()
@@ -517,19 +521,20 @@ class DuckClient:
             waited += wait
             if status in (418, 429):
                 gate_streak += 1
-                # First gate: same proof, new sockets. Second: spend a mint.
-                # Third: try the other origin, which sits on different edges.
-                if gate_streak % 2 == 1:
+                # Different edges answer differently; switching costs nothing.
+                if self.base != self.alt_base:
+                    self.base, self.alt_base = self.alt_base, self.base
+                    debug(f"failing over to {self.base}")
+                if status == 418:
+                    # A rejected challenge stays rejected on every socket and
+                    # origin. Only a new mint can clear it.
+                    self._reset()
+                    refresh = True
+                else:
+                    # Throttled, not challenged: the proof is still valid, so
+                    # wait it out without spending a handshake.
                     self._reset(keep_proof=True)
                     refresh = False
-                else:
-                    self._reset()
-                    refresh = True
-                if gate_streak >= 3 and self.base != self.alt_base:
-                    self.base, self.alt_base = self.alt_base, self.base
-                    self._reset()
-                    refresh = True
-                    debug(f"failing over to {self.base}")
         hint = ""
         if status in (418, 429):
             hint = " (upstream is gating this IP; wait a minute and retry)"

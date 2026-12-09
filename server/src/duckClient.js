@@ -49,8 +49,13 @@ const INPUT_ERRORS = new Set([
 // 418 ERR_CHALLENGE and 429 ERR_RATE_LIMIT are gates, not proof expiry: the
 // gate opens by waiting. Re-handshaking the instant one lands re-arms it, which
 // is how a single gated request used to burn every attempt in under a minute.
+// The model listing is stable for hours and every agent fetches it on start-up.
+const MODELS_TTL = 5 * 60 * 1000;
+
 const GATE = {
-  base: { 418: 8000, 429: 12000 },
+  // A 429 is a real throttle and needs a long wait; a 418 is a rejected
+  // challenge and is answered with a new mint plus a short pause.
+  base: { 418: 4000, 429: 12000 },
   fallback: 3000,
   max: 60000,
 };
@@ -187,8 +192,8 @@ class DuckClient {
     this._proofAt = 0;
     this._proofInflight = null;
     this._proofTTL = 180000;
-    // Minting a challenge is the gate-attracting operation; never mint faster
-    // than the floor, reuse the proof on clean sockets instead.
+    // The proof is cached for a window; the floor only guards proactive
+    // refreshes. A rejected proof is cleared and re-minted instead.
     this._mintFloor = 15000;
     // The proof is bound to the socket it was issued on, so handshake and chat
     // share one long-lived agent.
@@ -206,8 +211,8 @@ class DuckClient {
   async _getProof(force = false) {
     const age = Date.now() - this._proofAt;
     const fresh = this._proof && age < this._proofTTL;
-    // `force` means "the server rejected this proof", not "mint at any cost":
-    // a proof younger than the mint floor is retried on new sockets first.
+    // `force` means "the server rejected this proof"; callers clear it first,
+    // so this floor only dampens proactive refresh from a live proof.
     if (fresh && (!force || age < this._mintFloor)) return this._proof;
     if (this._proofInflight) return this._proofInflight;
     this._proofInflight = (async () => {
@@ -322,6 +327,27 @@ class DuckClient {
   }
 
   async models() {
+    // The listing changes rarely and is fetched by every agent on start-up, so a
+    // warm process answers from cache instead of spending gateway budget.
+    if (this._modelsCache && Date.now() - this._modelsAt < MODELS_TTL) return this._modelsCache;
+    let last = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const data = await this._fetchModels();
+        this._modelsCache = data;
+        this._modelsAt = Date.now();
+        return data;
+      } catch (e) {
+        last = e;
+        const status = e instanceof DuckError ? e.status : null;
+        if (status !== 418 && status !== 429 && !(status >= 500)) throw e;
+        await sleep(Math.min(GATE.base[status] * 2 ** attempt + Math.floor(Math.random() * 1000), GATE.max));
+      }
+    }
+    throw last;
+  }
+
+  async _fetchModels() {
     const agent = makeAgent(1);
     try {
       await this._bootstrap(agent);
@@ -475,12 +501,16 @@ class DuckClient {
       await sleep(backoff);
       if (status === 418 || status === 429) {
         gateStreak += 1;
-        // New sockets every gate; a fresh challenge only every second one.
-        // Minting is the operation the gate punishes, so try the proof we
-        // already hold on clean sockets before spending another handshake.
+        // 418: a rejected challenge stays rejected on every socket, so the next
+        // attempt gets a new one. 429: throttled, not challenged — keep the proof
+        // and wait, no handshake spent.
         this.close();
-        if (gateStreak % 2 === 0) this._proof = null;
-        refresh = gateStreak % 2 === 0;
+        if (status === 418) {
+          this._proof = null;
+          refresh = true;
+        } else {
+          refresh = false;
+        }
       }
     }
     throw new DuckError(`chat failed after 5 attempts: ${last}`, status);

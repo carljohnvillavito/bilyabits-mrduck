@@ -74,20 +74,19 @@ test("recovers after a gate", async () => {
   assert.strictEqual(await collect(client), "hello");
 });
 
-test("reuses the proof on new sockets before minting", async () => {
+test("mints again after a rejected challenge", async () => {
   const { client, events } = harness([response(418, gateBody()), response(200, "", SSE_OK)]);
   await collect(client);
-  assert.deepStrictEqual(events, ["mint", "post", "reset", "post"]);
+  assert.deepStrictEqual(events, ["mint", "post", "reset", "mint", "post"]);
 });
 
-test("mints after the second gate", async () => {
+test("keeps the proof through a throttle", async () => {
   const { client, events } = harness([
-    response(418, gateBody()),
-    response(418, gateBody()),
+    response(429, gateBody(429, "ERR_RATE_LIMIT")),
     response(200, "", SSE_OK),
   ]);
   assert.strictEqual(await collect(client), "hello");
-  assert.strictEqual(events.filter((e) => e === "mint").length, 2);
+  assert.strictEqual(events.filter((e) => e === "mint").length, 1);
 });
 
 test("waits out a 429 as well", async () => {

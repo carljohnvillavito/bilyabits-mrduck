@@ -185,9 +185,10 @@ Operational notes:
 
 - The rate limiter, session store, and challenge cache are **in-process**. That
   is correct for a single container and wrong for serverless.
-- The challenge proof is cached for 180 seconds and reused across sockets; only
-  the mint is rate-limited by upstream, so re-solving on a `418` makes the block
-  worse. See [The gate](#the-gate-418-err_challenge).
+- The challenge proof is cached for 180 seconds and reused across sockets. A
+  `418` kills that proof for good, so the retry spends a fresh mint on it; a
+  `429` leaves the proof valid and is waited out. See
+  [The gate](#the-gate-418-err_challenge).
 
 ---
 
@@ -502,12 +503,11 @@ and default to `502` on transport failure.
 
 **The proof is time-bound, not connection-bound (measured).** A proof minted by
 one client was accepted by two other clients on fresh TCP connections, and the
-same proof was accepted four times in a row. What *is* expensive is **minting**:
-challenge handshakes count against the same per-IP budget as chat calls, so a
-retry loop that re-solves on every `418` extends its own block. Both clients
-therefore cache the proof for 180 s, keep it across a rejected attempt, and only
-spend a fresh mint when reusing the old proof on clean sockets has already
-failed.
+same proof was accepted four times in a row. But a *rejected* proof never comes
+back: after a `418`, replaying the same proof on new sockets and on the other
+origin succeeded **0 times out of 8**, while a fresh mint of the same request
+succeeded **3 out of 5**. So `418` is answered with a new handshake, `429` is
+answered with patience — and every retry runs on a new socket pool.
 
 ### The gate (`418 ERR_CHALLENGE`)
 
@@ -524,21 +524,24 @@ Measured against the live endpoint from a residential IP:
 | observation | result |
 |---|---|
 | 3 chat calls back-to-back | 4th and later return `429 ERR_RATE_LIMIT` |
+| 6 chat calls with one proof, no pause | 5 × `200`, then `418` |
+| that rejected proof replayed 20 s later | `418` — a rejected proof never recovers |
+| rejected proof replayed on new sockets / other origin | `0 / 8` `200` |
+| fresh mint immediately after a `418` | `3 / 5` `200`, rest `418` until the window decays |
 | fresh mint per call, 4 s apart | ~50 % `418`, alternating with `200` |
-| re-minted proof during the block | `418` again — minting does not help |
-| same proof reused, no new mint | `418` while the block holds |
 | a single request after ~90-150 s of quiet | `200` |
 | the same request from a clean IP | `200` immediately |
 
 So the gate is **per source IP and time-based**, it clears in one to a few
 minutes, and hammering it makes it last longer. A shared/CGNAT IP inherits other
 users' pressure, which is the usual reason a single command fails on a fresh
-machine.
+machine. One correction to the folklore: a fresh challenge is not itself a
+punishment — a `418` *requires* one, because the old proof is dead. What extends
+the block is retrying without waiting.
 
-Clients must therefore *wait and reuse*, never re-solve on contact:
 `duckduckgo.com` fronts the same `/duckchat/v1` surface on different edge
-infrastructure and answers while `duck.ai` is gating, so both clients can fail
-over to it.
+infrastructure and answers while `duck.ai` is gating, so every retry alternates
+origins before it spends a mint.
 
 ### Request body schema
 
@@ -608,7 +611,8 @@ Both clients share one policy: a gate is waited out before anything is re-solved
 | status | behaviour |
 |---|---|
 | `200` | stream |
-| `418` / `429` | sleep (base 8 s / 12 s, doubling, jittered, 60-90 s cap), drop the socket pool, **reuse the proof**; mint a new challenge only if the reused proof is gated again; from the third consecutive gate, fail over to `duckduckgo.com` |
+| `418 ERR_CHALLENGE` | sleep (base 4 s, doubling, jittered, 60 s cap), drop the socket pool, alternate origin, **mint a fresh challenge** — a rejected proof is dead |
+| `429 ERR_RATE_LIMIT` | sleep (base 12 s, doubling, jittered, 60 s cap), drop the socket pool, **keep the proof** — a throttle does not invalidate it |
 | `400`, `404` | fail fast — client/request error, retrying cannot help |
 | `ERR_INPUT_LIMIT`, `ERR_BAD_REQUEST`, `ERR_CONVERSATION_LIMIT`, `ERR_UNSUPPORTED_MODEL` (in an SSE frame or a JSON body) | fail fast as `permanent` |
 | `5xx` / transport | retry with backoff; a local solver failure is `permanent` |
@@ -1115,8 +1119,8 @@ cd python && python3 -m unittest test_retry -v  # 10 tests
 ```
 
 They pin the ordering that fixes the `418` failure mode: *wait → drop the pool →
-reuse the proof → post*, a fresh mint only on the second consecutive gate, and
-fail-fast on input errors.
+mint on a `418` / keep the proof on a `429` → post*, plus fail-fast on input
+errors.
 
 ### Vendor SDK proof
 
@@ -1148,10 +1152,11 @@ node tools/probe-models.js gpt-6-luna # specific IDs
 
 ### Known-flaky upstream behaviour
 
-- `418 ERR_CHALLENGE` is a per-IP cooldown, not proof expiry. It outlives a
-  single retry loop during rapid back-to-back runs and clears in 90-150 s of
-  quiet; re-solving the challenge inside the window makes it last longer.
-  `429 ERR_RATE_LIMIT` is the same budget, shorter window.
+- `418 ERR_CHALLENGE` is a per-IP cooldown, not proof expiry — but it does kill
+  the proof in hand: a rejected proof replayed `0 / 8` times across sockets and
+  origins. A fresh mint clears it immediately about `3 / 5` of the time, and the
+  rest of the block decays over 90-150 s of quiet. `429 ERR_RATE_LIMIT` is the
+  same budget, shorter window, and leaves the proof valid.
 - Daily quota is per-IP; `/v1/usage` is the source of truth.
 
 ---
@@ -1166,11 +1171,12 @@ the body return `400`.
 when truthy; the durable continuation API is not replicated. Sessions in this
 service simply resend `messages`, which is also what agents do natively.
 
-**One pinned connection per attempt.** The proof itself is reusable across
-sockets (measured), but the gate is enforced per connection as well as per IP,
-so every retry runs on a fresh pool while keeping the proof it already holds.
-Minting is the operation that counts against the budget, so a fresh challenge is
-only spent once reuse has failed.
+**New pool per attempt, new proof per `418`.** The proof itself is reusable
+across sockets (measured), but a *rejected* proof is dead — replaying it on new
+sockets or the other origin never worked (`0 / 8`). So every attempt gets a
+fresh socket pool, a `418` spends a new mint, and a `429` keeps the proof it
+already holds while it waits. Origins alternate on every gate, because
+`duckduckgo.com` sits on different edges.
 
 **Fail fast on `400`/`404` and on the upstream `ERR_*` input classes.** Retrying
 a malformed request burns budget and time. Only `418`, `429`, and `5xx` are
@@ -1198,7 +1204,7 @@ separate `400`s, each reproducible.
 
 | symptom | cause | fix |
 |---|---|---|
-| `418 ERR_CHALLENGE` repeatedly | per-IP cooldown; the IP is shared (CGNAT, VPN, a busy host) or the client re-solves too hard | the client now waits, reuses the proof, changes sockets and fails over to `duckduckgo.com`; if it still fails, wait a minute, or set a **sticky** `HTTPS_PROXY` |
+| `418 ERR_CHALLENGE` repeatedly | per-IP cooldown; the IP is shared (CGNAT, VPN, a busy host) and the proof in hand was rejected | the client drops the pool, alternates origin, mints a fresh challenge with a short doubling wait and rides it out; if it still fails, wait a minute, or set a **sticky** `HTTPS_PROXY` |
 | every call stalls for minutes then succeeds | the gate is being waited out, not hung | expected; `DUCK_DEBUG=1` shows each attempt, `DUCK_RETRY_BUDGET_S` caps it |
 | `400 ERR_BAD_REQUEST` on multi-turn | assistant turn sent as `content` string, or consecutive same-role turns | use `parts`, merge roles (already handled) |
 | `400` with `role:"system"` | upstream rejects system turns | fold into the first user turn |

@@ -167,12 +167,23 @@ async function main() {
   await sleep(3000);
 
   console.log("[5] OpenAI tool call, stream");
-  const st = await sse("/v1/chat/completions", {
-    model: MODEL,
-    messages: [{ role: "user", content: FORCE }],
-    tools: TOOLS,
-    stream: true,
-  });
+  // The upstream model answers the forced prompt with prose now and then; the
+  // tool path itself is what this asserts, so retry the sample rather than the
+  // transport.
+  let st = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    st = await sse("/v1/chat/completions", {
+      model: MODEL,
+      messages: [{ role: "user", content: FORCE }],
+      tools: TOOLS,
+      stream: true,
+    });
+    if (st.events.some((e) => (e.choices?.[0]?.delta?.tool_calls || []).length > 0)) break;
+    if (attempt < 3) {
+      console.log(`  note  attempt ${attempt} streamed prose, retrying`);
+      await sleep(4000);
+    }
+  }
   const content = st.events.map((e) => e.choices?.[0]?.delta?.content || "").join("");
   const streamedCalls = st.events.flatMap((e) => e.choices?.[0]?.delta?.tool_calls || []);
   const finish = st.events.map((e) => e.choices?.[0]?.finish_reason).filter(Boolean).pop();

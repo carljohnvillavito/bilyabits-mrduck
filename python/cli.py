@@ -245,6 +245,25 @@ def run(args: argparse.Namespace) -> int:
 
 API_URL = "http://localhost:3000"
 
+def single_dash_aliases(parser: argparse.ArgumentParser) -> dict:
+    """Map `-long-name` to `--long-name`.
+
+    People type `-help`, `-web-search`, `-json` for long options. argparse only
+    accepts the double-dash spelling, so the attempt dies as an unknown option
+    and dumps usage. Collect every long option from the root parser and every
+    subparser, then rewrite the matching tokens before parsing.
+    """
+    names: set[str] = set()
+    stack = [parser]
+    while stack:
+        p = stack.pop()
+        for action in p._actions:
+            names.update(o for o in action.option_strings if o.startswith("--"))
+            if isinstance(action, argparse._SubParsersAction):
+                stack.extend(action.choices.values())
+    return {name[1:]: name for name in names}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="duck", description="Duck.ai scraper CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -265,7 +284,9 @@ def main() -> None:
     c.add_argument("--can-use-tools", action="store_true", help="allow tool usage")
     c.add_argument("--out", default=".", help="directory to save generated images (default: .)")
 
-    args = p.parse_args()
+    aliases = single_dash_aliases(p)
+    argv = [aliases.get(a, a) if not a.startswith("--") else a for a in sys.argv[1:]]
+    args = p.parse_args(argv)
     try:
         sys.exit(run(args))
     except KeyboardInterrupt:

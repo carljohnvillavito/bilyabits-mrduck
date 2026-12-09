@@ -108,42 +108,40 @@ class GateTest(unittest.TestCase):
             self.assertEqual(self.run_stream(client), "hello")
             self.assertEqual(len(sleeps), 2)
 
-    def test_reuses_the_proof_before_spending_a_mint(self):
-        """Minting is what the gate punishes, so the first retry reuses the proof."""
+    def test_mints_after_a_rejected_challenge(self):
+        """A 418 is a rejected proof: replaying it never works, so mint again."""
         client = self.make([FakeResponse(418, gate_body()), FakeResponse(200, lines=SSE_OK)])
         with mock.patch.object(dc.time, "sleep", side_effect=lambda _s: client.events.append("sleep")), \
              mock.patch.object(dc.random, "uniform", return_value=0.0):
             self.run_stream(client)
-        self.assertEqual(
-            client.events,
-            ["mint", "post", "sleep", "reset-keep", "post"],
-        )
+        self.assertEqual(client.events, ["mint", "post", "sleep", "reset", "mint", "post"])
 
-    def test_mints_after_the_second_gate(self):
+    def test_throttle_keeps_the_proof(self):
+        """A 429 is a rate limit, not a bad proof: wait, don't spend a handshake."""
         client = self.make(
             [
                 FakeResponse(418, gate_body()),
-                FakeResponse(418, gate_body()),
+                FakeResponse(429, gate_body(429, "ERR_RATE_LIMIT")),
                 FakeResponse(200, lines=SSE_OK),
             ]
         )
         with mock.patch.object(dc.time, "sleep"), mock.patch.object(dc.random, "uniform", return_value=0.0):
             self.run_stream(client)
         self.assertEqual(client.events.count("mint"), 2)
-        self.assertIn("reset", client.events)
+        self.assertIn("reset-keep", client.events)
 
     def test_fails_over_to_the_other_origin(self):
-        client = self.make([FakeResponse(418, gate_body()) for _ in range(3)] + [FakeResponse(200, lines=SSE_OK)])
+        client = self.make([FakeResponse(418, gate_body()), FakeResponse(200, lines=SSE_OK)])
         client.alt_base = "https://duckduckgo.com"
         with mock.patch.object(dc.time, "sleep"), mock.patch.object(dc.random, "uniform", return_value=0.0):
-            self.run_stream(client, retries=4)
+            self.run_stream(client)
         self.assertEqual(client.base, "https://duckduckgo.com")
 
     def test_resets_sockets_on_gate(self):
         client = self.make([FakeResponse(418, gate_body()), FakeResponse(200, lines=SSE_OK)])
         with mock.patch.object(dc.time, "sleep"), mock.patch.object(dc.random, "uniform", return_value=0.0):
             self.run_stream(client)
-        self.assertEqual(client.events.count("reset-keep"), 1)
+        self.assertEqual(client.events.count("reset") + client.events.count("reset-keep"), 1)
 
     def test_input_errors_are_permanent(self):
         client = self.make([FakeResponse(400, gate_body(400, "ERR_BAD_REQUEST", None))])
@@ -163,12 +161,12 @@ class GateTest(unittest.TestCase):
 
     def test_budget_stops_long_stalls(self):
         client = self.make([FakeResponse(418, gate_body()) for _ in range(6)])
-        with mock.patch.dict("os.environ", {"DUCK_RETRY_BUDGET_S": "20"}), \
+        with mock.patch.dict("os.environ", {"DUCK_RETRY_BUDGET_S": "10"}), \
              mock.patch.object(dc.time, "sleep", side_effect=lambda _s: client.events.append("sleep")), \
              mock.patch.object(dc.random, "uniform", return_value=0.0):
             with self.assertRaises(dc.DuckError):
                 self.run_stream(client, retries=6)
-        # 8s then 16s would exceed the 20s budget, so exactly one wait happens.
+        # 418 base 4 s: a 4 s wait fits the 10 s budget, the following 8 s does not.
         self.assertEqual(client.events.count("sleep"), 1)
 
 
