@@ -100,31 +100,36 @@ Two processes share the same protocol knowledge:
 ├── server/
 │   ├── src/
 │   │   ├── index.js         process entry, graceful shutdown
-│   │   ├── app.js           routes, auth, rate limit, sessions
-│   │   ├── duckClient.js    challenge, headers, SSE, retry, quota
+│   │   ├── app.js           routes, auth, rate limit, sessions, /uptime/cycle
+│   │   ├── duckClient.js    challenge, headers, SSE, retry, quota, model cache
 │   │   ├── toolBridge.js    sentinel protocol, message normalisation
 │   │   ├── openai.js        /v1/chat/completions adapter
 │   │   └── anthropic.js     /v1/messages adapter
 │   ├── test/
-│   │   ├── agents.test.js   36 live assertions, no mocks
-│   │   ├── gate.test.js     retry policy against a scripted upstream (no network)
-│   │   └── sdk-proof.mjs    vendor-SDK round-trip proof
-│   ├── tools/
-│   │   ├── probe-models.js  chat against named model IDs
-│   │   └── sweep-models.js  enumerate + test every advertised model
-│   ├── .env.example
+│   │   ├── agents.test.js       36 live assertions, no mocks
+│   │   ├── gate.test.js         retry policy against a scripted upstream (no network)
+│   │   ├── claude-code.test.js  Claude Code shaped requests against FakeDuck
+│   │   └── sdk-proof.mjs        vendor-SDK round-trip proof
+│   ├── tools/               probe + sweep every advertised model
 │   └── package.json
 ├── python/
 │   ├── duck_client.py       reference client (mirrors duckClient.js)
-│   ├── cli.py               chat CLI with spinner, images, sessions
-│   ├── test_retry.py        retry policy against a scripted upstream (no network)
+│   ├── cli.py               chat CLI: spinner, images, sessions, proof cache
+│   ├── test_retry.py        gate handling (no network)
+│   ├── test_cli.py          CLI routing (no network)
+│   ├── test_proof_cache.py  cross-process proof reuse (no network)
 │   └── solve_challenge.js   JS challenge harness used by the Python path
-├── scripts/
-│   └── deploy-render.sh     Render API deploy trigger + status poll
-├── render.yaml              Render blueprint
-├── Dockerfile               container image for any host
+├── scripts/                 deploy + uptime helpers (InstaBox, Render, Fly, HF, systemd)
+├── .github/workflows/       uptime dispatch workflow (see below)
+├── render.yaml, fly.toml, Dockerfile, docker-compose.yml, space/
 └── README.md
 ```
+
+### Where the project lives
+
+- **Project**: [carljohnvillavito/bilyabits-mrduck](https://github.com/carljohnvillavito/bilyabits-mrduck) — code, issues, pull requests, releases. This is the only repository that matters for contributing.
+- **Ops (private)**: `emeraldgod3v3/bilyabits-mrduck-ops` holds one workflow and three secrets, because GitHub Actions is disabled on the project's account. The deployed machine dispatches `uptime.yml` there so a runner can perform the `suspend -> start` a free-plan machine cannot do for itself. Nothing about the product lives there, and the copy in this repository is the documented one — fork-friendly, just not executable on this account.
+- **API key**: the demo key in this README and in the tests is the one the live deployment accepts. Publishing it is deliberate: the point is that a reader can call the service immediately. It is rate limited per IP and sits behind the same upstream gate as everything else.
 
 ---
 
@@ -983,12 +988,12 @@ API:
 
 So the reset has to be requested from off-box, and the machine is perfectly capable
 of *asking*. `duck-watchdog.timer` reads the run age every ten minutes and, at
-`cap − 25`, dispatches the `uptime.yml` workflow on the mirror repo; the runner does
+`cap − 25`, dispatches the `uptime.yml` workflow on the private ops repo; the runner does
 the suspend → start. Measured end to end, machine-initiated:
 
 ```
 [2026-12-04T15:03:09Z] running 15 min of 120 (cycle at 10)
-[2026-12-04T15:03:09Z] at the deadline: dispatching emeraldgod3v3/bilyabits-mrduck uptime.yml
+[2026-12-04T15:03:09Z] at the deadline: dispatching emeraldgod3v3/bilyabits-mrduck-ops uptime.yml
 [2026-12-04T15:03:10Z] dispatch 204
         run 47360503042 started 15:03:10
 [2026-12-04T15:03:28Z] cycling: suspend -> start (run clock reset, no cooldown owed)
